@@ -1,0 +1,12 @@
+# Byggprofil for minimal firmware.
+#
+# Pin kjerneversjonen etter første vellykkede bygg: bytt ut <versjon> med det
+# `arduino-cli core list` viser for arduino:renesas_uno, og fjern kommentaren.
+# Da bygger senere økter mot nøyaktig samme kjerne.
+#
+# profiles:
+#   minima:
+#     fqbn: arduino:renesas_uno:minima
+#     platforms:
+#       - platform: arduino:renesas_uno (<versjon>)
+# default_profile: minima

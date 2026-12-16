@@ -1,0 +1,122 @@
+# Minimal regulering – firmware og protokoll
+
+Dette er grunnlaget for omstarten: bare temperaturmåling, én regulator på platen,
+én PWM-utgang med retning, og et JSON-API. Ingen profiler, ingen EEPROM, ingen
+pustesensor, ingen kalibreringstabeller. De kommer tilbake først når denne delen
+er målt på benk.
+
+## Struktur
+
+| Fil | Innhold |
+| --- | --- |
+| `muse_min/muse_min.ino` | Arduino-limet: ADC, PWM, serieport, hovedløkke |
+| `muse_min/src/control.*` | Regulator og utgangsvokter. Ren C++, ingen Arduino-avhengighet |
+| `muse_min/src/thermistor.*` | Rå ADC-kode til temperatur, med gyldighet som eget felt |
+| `muse_min/src/protocol.*` | Linjeprotokollen, parser og formattering |
+| `../host_tests/run.sh` | Bygger og kjører vertstestene med g++. Krever ikke Arduino |
+| `../tools/muse_monitor.py` | PC-klient: strømmer status, logger jsonl, kjører stegtest |
+
+Kjernen er med vilje uavhengig av Arduino, slik at den samme koden som kjører på
+kortet også kjøres i vertstestene.
+
+## Bygg og last opp
+
+```bash
+arduino-cli core install arduino:renesas_uno
+arduino-cli compile --fqbn arduino:renesas_uno:minima firmware/muse_min
+arduino-cli upload  --fqbn arduino:renesas_uno:minima -p /dev/ttyACM0 firmware/muse_min
+```
+
+Pin kjerneversjonen i `sketch.yaml` etter første vellykkede bygg, med versjonen
+`arduino-cli core list` viser. Da bygger senere økter mot nøyaktig samme kjerne.
+
+Simulert bygg, uten sensorer tilkoblet:
+
+```bash
+arduino-cli compile --fqbn arduino:renesas_uno:minima \
+  --build-property "compiler.cpp.extra_flags=-DMUSE_SIMULATE=1" firmware/muse_min
+```
+
+## Pinner
+
+Bekreft hver av disse mot kortet før du gir effekt.
+
+| Signal | Pinne | Merknad |
+| --- | --- | --- |
+| Platetemperatur | A1 | 10 k termistor mot 4,096 V ekstern referanse |
+| Rektaltemperatur | A2 | samme målekjede. Måles og logges, styrer ikke regulatoren |
+| PWM til DRI0041 | D6 | 500 Hz via `PwmOut` |
+| Retning IN3 | D4 | |
+| Retning IN4 | D5 | |
+
+Uten ekstern 4,096 V på AREF: bytt `analogReference(AR_EXTERNAL)` til `AR_DEFAULT`
+og sett `reference_v` til 5,0 i `ThermistorConfig`.
+
+## Protokoll
+
+Én JSON-linje per melding i begge retninger, 115200 baud. Ingenting annet
+skrives til porten, så en logg kan leses maskinelt uten å filtrere bort fritekst.
+
+### Kommandoer fra PC
+
+| Kommando | Virkning |
+| --- | --- |
+| `{"cmd":"hello"}` | svarer med firmwareversjon |
+| `{"cmd":"status"}` | én statuslinje |
+| `{"cmd":"stream","value":5}` | status 5 ganger per sekund, `0` slår av |
+| `{"cmd":"ping"}` | livstegn fra PC-en |
+| `{"cmd":"arm"}` | tillat drift av utgangen. Avvises hvis platemålingen ikke er brukbar |
+| `{"cmd":"stop"}` | nuller utgangen umiddelbart og fjerner tillatelsen |
+| `{"cmd":"mode","value":"pid"}` | `pid`, `manual` eller `off` |
+| `{"cmd":"setpoint","value":33.5}` | platesettpunkt i °C |
+| `{"cmd":"manual","value":-10}` | fast pådrag i prosent, kun i manuell modus |
+| `{"cmd":"limit","value":20}` | øvre pådrag i begge retninger |
+| `{"cmd":"gains","kp":2,"ki":0.1,"kd":0}` | regulatorparametre |
+
+Hver kommando besvares med `{"type":"ack","cmd":…,"accepted":true|false,"reason":…}`.
+En avvist kommando sier hvorfor. Et svar hører til kommandoen det nevner, så et
+livstegn kan aldri kvittere ut noe annet.
+
+### Status fra kortet
+
+Statuslinjen skiller mellom det regulatoren ba om og det som faktisk ble satt:
+
+| Felt | Betydning |
+| --- | --- |
+| `plate_c`, `rectal_c` | temperatur, eller `null` ved sensorfeil |
+| `plate_valid`, `rectal_valid` | gyldighet som eget felt, aldri kodet inn i verdien |
+| `plate_age_ms`, `rectal_age_ms` | alder siden siste gyldige måling |
+| `plate_raw`, `rectal_raw` | rå ADC-kode, bevart for etterprøving |
+| `setpoint_c` | settpunktet regulatoren bruker nå |
+| `requested_pct` | det regulatoren ba om, før begrensning |
+| `output_pct` | det som faktisk ble satt på maskinvaren |
+| `block` | hvorfor utgangen ikke drives, eller `none` |
+| `block_mask` | alle aktive årsaker samtidig, som bitmaske |
+| `armed`, `mode`, `limit_pct`, `kp`, `ki`, `kd` | tilstand og parametre |
+| `fw`, `proto`, `sim`, `uptime_ms` | identitet: firmware, protokoll, simulert eller benk |
+
+Positivt pådrag varmer, negativt kjøler. Fortegnskonvensjonen har snudd to
+ganger i prosjektets historie, så den er låst med en test.
+
+## Sikkerhetsregler i koden
+
+- Ved oppstart er systemet stoppet. Utgangen kan ikke drives før `arm`.
+- `arm` avvises hvis platemålingen er ugyldig, for gammel eller utenfor 5–45 °C.
+- Enhver sperre nuller utgangen i samme steg, uten filtrering eller nedrampning.
+- Den harde grensen settes til slutt, etter all annen beregning, så en senket
+  grense virker fra neste steg.
+- En sperre stanser aldri målingen. Måling og logging løper videre, slik at
+  sperren kan oppheves av seg selv når signalet er tilbake.
+- `stop` fjerner tillatelsen, så en ny start er en bevisst handling.
+- Standard øvre pådrag er 20 %. Hev det bevisst når kjølevannet er bekreftet.
+
+## Benkprosedyre, første gang
+
+1. Kjør vertstestene: `host_tests/run.sh`. De skal være grønne før flashing.
+2. Flash kortet uten last tilkoblet. Bekreft `{"type":"event","event":"boot"}`.
+3. `python3 tools/muse_monitor.py -p <PORT> --watch 20`. Se at begge
+   temperaturene er plausible, at `block` er `not_armed` og `output_pct` er 0.
+4. Mål utgangen med oscilloskop eller multimeter før Peltier kobles til.
+   Bekreft 0 % ved oppstart, og i begge retninger etter et lite manuelt steg.
+5. Koble last og kjølevann. Kjør `--step -10 --seconds 120` og logg forløpet.
+6. Først da gir det mening å se på regulatorparametrene.

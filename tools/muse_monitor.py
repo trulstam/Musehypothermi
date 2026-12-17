@@ -26,7 +26,10 @@ import json
 import pathlib
 import sys
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fluke1524  # noqa: E402  the reference thermometer, optional
 
 try:
     import serial
@@ -97,6 +100,19 @@ class Link:
             self._record("rx", text, parsed)
             out.append(parsed if parsed is not None else {"type": "unparsed", "raw": text})
 
+    def record_external(self, source: str, payload: Dict[str, Any]) -> None:
+        """Log a reading taken by another instrument on the same host clock.
+
+        Both logs land in one file, so the reference and the plate need no
+        clock alignment afterwards: the host stamped them both.
+        """
+        if not self.log:
+            return
+        entry = {"host_time": payload.get("host_time", time.time()),
+                 "dir": "ref", "source": source, "reading": payload}
+        self.log.write(json.dumps(entry) + "\n")
+        self.log.flush()
+
     def _record(self, direction: str, text: str, parsed: Optional[Dict[str, Any]]) -> None:
         if not self.log:
             return
@@ -105,6 +121,15 @@ class Link:
             entry["parsed"] = parsed
         self.log.write(json.dumps(entry) + "\n")
         self.log.flush()
+
+
+def service_reference(link: Link, reference: Optional["fluke1524.Poller"]) -> None:
+    """Give the reference thermometer a turn. Costs nothing when absent."""
+    if reference is None:
+        return
+    for reading in reference.tick():
+        link.record_external("fluke1524", reading)
+        print(fluke1524.describe(reading))
 
 
 def describe(message: Dict[str, Any]) -> str:
@@ -124,7 +149,8 @@ def describe(message: Dict[str, Any]) -> str:
 
 
 def run_sequence(link: Link, phases: list, limit: float, hz: float,
-                 abort_below_c: float, abort_above_c: float) -> None:
+                 abort_below_c: float, abort_above_c: float,
+                 reference: Optional["fluke1524.Poller"] = None) -> None:
     """Hold a list of (percent, seconds) phases in manual mode, then stop.
 
     This is the shape every characterisation run in the test plan needs: settle,
@@ -148,6 +174,7 @@ def run_sequence(link: Link, phases: list, limit: float, hz: float,
             link.send({"cmd": "manual", "value": percent})
             deadline = time.time() + seconds
             while time.time() < deadline:
+                service_reference(link, reference)
                 if time.time() - last_ping > 1.0:
                     link.send({"cmd": "ping"})
                     last_ping = time.time()
@@ -179,12 +206,14 @@ def parse_phases(text: str) -> list:
     return phases
 
 
-def watch(link: Link, seconds: float, hz: float) -> None:
+def watch(link: Link, seconds: float, hz: float,
+          reference: Optional["fluke1524.Poller"] = None) -> None:
     link.send({"cmd": "hello"})
     link.send({"cmd": "stream", "value": hz})
     deadline = time.time() + seconds
     last_ping = 0.0
     while time.time() < deadline:
+        service_reference(link, reference)
         if time.time() - last_ping > 1.0:
             link.send({"cmd": "ping"})
             last_ping = time.time()
@@ -194,7 +223,8 @@ def watch(link: Link, seconds: float, hz: float) -> None:
     link.send({"cmd": "stream", "value": 0})
 
 
-def step_test(link: Link, percent: float, seconds: float, limit: float, hz: float) -> None:
+def step_test(link: Link, percent: float, seconds: float, limit: float, hz: float,
+              reference: Optional["fluke1524.Poller"] = None) -> None:
     print(f"Steg: {percent:+.1f} % i {seconds:.0f} s. Ctrl-C stopper og nuller utgangen.")
     link.send({"cmd": "limit", "value": max(abs(percent), limit)})
     link.send({"cmd": "stream", "value": hz})
@@ -205,6 +235,7 @@ def step_test(link: Link, percent: float, seconds: float, limit: float, hz: floa
     deadline = time.time() + seconds
     last_ping = 0.0
     while time.time() < deadline:
+        service_reference(link, reference)
         if time.time() - last_ping > 1.0:
             link.send({"cmd": "ping"})
             last_ping = time.time()
@@ -238,6 +269,10 @@ def main() -> int:
                         help="avbryt hvis platen går under denne temperaturen")
     parser.add_argument("--abort-above", type=float, default=40.0,
                         help="avbryt hvis platen går over denne temperaturen")
+    parser.add_argument("--ref-port", help="serieport til Fluke 1524, f.eks. COM5")
+    parser.add_argument("--ref-baud", type=int, default=fluke1524.BAUD)
+    parser.add_argument("--ref-channels", default="1",
+                        help="kanaler på 1524, f.eks. \"1\" eller \"1,2\" (termopar kun på 1)")
     parser.add_argument("--run-id", help="kjøringens navn, f.eks. B3 eller C6")
     parser.add_argument("--flow", help="flow-innstilling, f.eks. lav, midt, hoy eller l/min")
     parser.add_argument("--coolant-c", type=float, help="kjølevannets inntakstemperatur")
@@ -270,8 +305,23 @@ def main() -> int:
         "note": args.note,
         "sequence": args.sequence,
         "limit_pct": args.limit,
+        "reference": "fluke1524" if args.ref_port else None,
+        "reference_channels": args.ref_channels if args.ref_port else None,
         "port": args.port,
     }.items() if value is not None}
+
+    reference = None
+    reference_port = None
+    if args.ref_port:
+        try:
+            channels = [int(part) for part in args.ref_channels.split(",") if part.strip()]
+        except ValueError:
+            raise SystemExit(f"Ugyldige kanaler: {args.ref_channels!r}. Bruk f.eks. 1 eller 1,2.")
+        if not channels:
+            raise SystemExit("--ref-channels må nevne minst én kanal.")
+        reference_port = fluke1524.open_port(args.ref_port, args.ref_baud)
+        reference = fluke1524.Poller(reference_port, channels)
+        print(f"Referanse: Fluke 1524 på {args.ref_port}, kanal {channels}.")
 
     link = Link(args.port, args.baud, log_path, metadata)
     try:
@@ -282,15 +332,17 @@ def main() -> int:
                 print(describe(message))
         elif args.sequence:
             run_sequence(link, parse_phases(args.sequence), args.limit, args.hz,
-                        args.abort_below, args.abort_above)
+                        args.abort_below, args.abort_above, reference)
         elif args.step is not None:
-            step_test(link, args.step, args.seconds, args.limit, args.hz)
+            step_test(link, args.step, args.seconds, args.limit, args.hz, reference)
         else:
-            watch(link, args.watch if args.watch else 15.0, args.hz)
+            watch(link, args.watch if args.watch else 15.0, args.hz, reference)
     except KeyboardInterrupt:
         print("\nAvbrutt, stopper utgangen.")
     finally:
         link.close()
+        if reference_port is not None:
+            reference_port.close()
     return 0
 
 

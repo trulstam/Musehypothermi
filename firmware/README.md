@@ -16,6 +16,7 @@ er målt på benk.
 | `muse_min/src/protocol.*` | Linjeprotokollen, parser og formattering |
 | `../host_tests/run.sh` | Bygger og kjører vertstestene med g++. Krever ikke Arduino |
 | `../tools/muse_monitor.py` | PC-klient: strømmer status, logger jsonl, kjører stegtest |
+| `../tools/fluke1524.py` | Referansetermometeret: poller Fluke 1524 over RS-232 uten å blokkere |
 
 Kjernen er med vilje uavhengig av Arduino, slik at den samme koden som kjører på
 kortet også kjøres i vertstestene.
@@ -151,3 +152,31 @@ nulles, og `arm` avvises til referansen er tilbake.
    Metadata som `--run-id`, `--flow`, `--coolant-c`, `--mass-g` og `--calibration`
    skrives som egen linje i loggen, slik at filen står alene.
 6. Først da gir det mening å se på regulatorparametrene.
+
+## Referansetermometer (Fluke 1524)
+
+Instrumentet er den kalibrerte referansen all temperaturkalibrering hviler på.
+Det snakker SCPI over RS-232 på minijack-porten: 9600 baud, 8N1. En DB9-kabel
+følger med, så PC-en trenger en USB-til-seriell-adapter.
+
+Det har ingen strømmemodus, og en avlesning tar omtrent ett sekund per kanal.
+`tools/fluke1524.py` er derfor en tilstandsmaskin, ikke en blokkerende lesing:
+den sender én `READ? <kanal>` når linja er ledig, tømmer det som har kommet, og
+leverer en avlesning først når hele linja er inne. Platesløyfa logger på 5 til
+10 Hz og skal aldri stoppe opp i et helt sekund mens referansen svarer.
+
+Begge loggene havner i samme fil, med `dir: "ref"` på referanseavlesningene og
+PC-klokka som felles tidsstempel. Da slipper vi å synkronisere to logger i
+etterkant:
+
+```
+python3 tools/muse_monitor.py -p <PORT> --ref-port <REF-PORT> --ref-channels 1 \
+    --sequence "0:30,-15:180,0:180" --limit 15 --run-id A3
+```
+
+To ting instrumentet selv setter grenser for. Termopar virker bare på kanal 1,
+så den kalibrerte proben og et termopar kan ikke leses samtidig. Og en kanal
+som er utenfor område eller har brudd svarer med et ord uten tall, for
+eksempel `OL`; det logges som ugyldig, aldri som null grader. Tier kanalen
+helt, logges det som `error: "timeout"` etter tre sekunder, slik at taushet
+ikke ser ut som en manglende prøve.

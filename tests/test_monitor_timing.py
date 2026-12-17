@@ -1,0 +1,99 @@
+"""Phase timing in tools/muse_monitor.py.
+
+Regression, 17 December 2026: the flow series asked for 120 s and 180 s phases
+and got 162 to 283 s. A steady status stream kept readline() returning just
+before its timeout, so the read loop never handed control back and the phase
+deadline was only checked between reads.
+
+Run: python3 tests/test_monitor_timing.py
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import time
+import types
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+# pyserial is not needed for this test: the module only uses it inside Link,
+# and the test supplies its own port object.
+sys.modules.setdefault("serial", types.SimpleNamespace(Serial=object))
+sys.modules.setdefault(
+    "serial.tools", types.SimpleNamespace(list_ports=types.SimpleNamespace(comports=list))
+)
+sys.modules.setdefault("serial.tools.list_ports", types.SimpleNamespace(comports=list))
+
+import tools.muse_monitor as monitor  # noqa: E402
+
+
+class EndlessPort:
+    """A port that always has another status line ready, like a live stream."""
+
+    def __init__(self):
+        self.written = []
+
+    def readline(self):
+        time.sleep(0.01)  # a line arrives well before any timeout
+        return b'{"type":"status","plate_c":20.0,"plate_valid":true,"output_pct":0.0}\n'
+
+    def write(self, data):
+        self.written.append(data)
+
+    def flush(self):
+        pass
+
+
+def make_link(port):
+    link = monitor.Link.__new__(monitor.Link)
+    link.ser = port
+    link.log = None
+    return link
+
+
+def main() -> int:
+    failures = 0
+
+    port = EndlessPort()
+    link = make_link(port)
+    started = time.time()
+    monitor.run_sequence(link, [(0.0, 1.0), (-5.0, 1.0)], limit=5.0, hz=5.0,
+                        abort_below_c=0.0, abort_above_c=35.0)
+    elapsed = time.time() - started
+
+    # Two one-second phases plus the half second the stop takes.
+    if not 2.0 <= elapsed <= 3.5:
+        print(f"FAIL phases took {elapsed:.2f} s, expected about 2.5 s")
+        failures += 1
+
+    # The sequence must never ask for more than the limit allows.
+    try:
+        monitor.run_sequence(make_link(EndlessPort()), [(-20.0, 1.0)], limit=5.0, hz=5.0,
+                            abort_below_c=0.0, abort_above_c=35.0)
+        print("FAIL a phase beyond the limit was accepted")
+        failures += 1
+    except SystemExit:
+        pass
+
+    # An abort threshold must end the run rather than wait out the phase.
+    class ColdPort(EndlessPort):
+        def readline(self):
+            time.sleep(0.01)
+            return b'{"type":"status","plate_c":-2.0,"plate_valid":true,"output_pct":-5.0}\n'
+
+    started = time.time()
+    monitor.run_sequence(make_link(ColdPort()), [(-5.0, 10.0)], limit=5.0, hz=5.0,
+                        abort_below_c=0.0, abort_above_c=35.0)
+    elapsed = time.time() - started
+    if elapsed > 3.0:
+        print(f"FAIL abort took {elapsed:.2f} s, expected to stop at once")
+        failures += 1
+
+    print(f"{3 - failures} of 3 checks passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

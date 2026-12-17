@@ -69,9 +69,21 @@ class Link:
         self.ser.flush()
         self._record("tx", line, None)
 
-    def poll(self) -> list:
+    def poll(self, until: Optional[float] = None) -> list:
+        """Read whatever has arrived, for at most a bounded stretch of time.
+
+        A steady status stream keeps readline() returning just before its
+        timeout, so an unbounded loop never ends and the caller's phase runs
+        long: the flow series on 17 December 2026 asked for 120 s phases and
+        got 162 to 244 s. `until` is an absolute time.time() value; callers
+        that only drain whatever is pending leave it out and get 0.5 s.
+        """
+        if until is None:
+            until = time.time() + 0.5
         out = []
         while True:
+            if time.time() >= until:
+                return out
             raw = self.ser.readline()
             if not raw:
                 return out
@@ -139,7 +151,7 @@ def run_sequence(link: Link, phases: list, limit: float, hz: float,
                 if time.time() - last_ping > 1.0:
                     link.send({"cmd": "ping"})
                     last_ping = time.time()
-                for message in link.poll():
+                for message in link.poll(until=min(deadline, time.time() + 0.2)):
                     print(describe(message))
                     plate = message.get("plate_c")
                     if isinstance(plate, (int, float)):
@@ -176,7 +188,7 @@ def watch(link: Link, seconds: float, hz: float) -> None:
         if time.time() - last_ping > 1.0:
             link.send({"cmd": "ping"})
             last_ping = time.time()
-        for message in link.poll():
+        for message in link.poll(until=min(deadline, time.time() + 0.2)):
             print(describe(message))
         time.sleep(0.05)
     link.send({"cmd": "stream", "value": 0})
@@ -196,7 +208,7 @@ def step_test(link: Link, percent: float, seconds: float, limit: float, hz: floa
         if time.time() - last_ping > 1.0:
             link.send({"cmd": "ping"})
             last_ping = time.time()
-        for message in link.poll():
+        for message in link.poll(until=min(deadline, time.time() + 0.2)):
             print(describe(message))
         time.sleep(0.05)
 

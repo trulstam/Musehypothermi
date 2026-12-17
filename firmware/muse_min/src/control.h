@@ -38,9 +38,17 @@ enum class Block : uint8_t {
     ModeOff,          // operator selected Off
 };
 
+// Absolute envelope, not settable from the protocol: below freezing the plate
+// ices up, and the hardware has no business above this ceiling.
+constexpr float kAbsolutePlateMinC = -10.0f;
+constexpr float kAbsolutePlateMaxC = 50.0f;
+
 struct Limits {
     float max_percent = 20.0f;     // authority in both directions
-    float plate_min_c = 5.0f;      // hard envelope on the plate measurement
+    // Operating envelope on the plate measurement. The default floor protects
+    // an animal on the plate; bench runs without one may lower it, down to the
+    // absolute limits above.
+    float plate_min_c = 5.0f;
     float plate_max_c = 45.0f;
     uint32_t max_age_ms = 1000;    // older than this counts as stale
     uint32_t heartbeat_ms = 0;     // 0 = no heartbeat required

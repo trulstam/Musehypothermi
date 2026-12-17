@@ -18,7 +18,7 @@
 
 namespace muse {
 
-constexpr const char *kFirmwareVersion = "muse-min 0.2.0";
+constexpr const char *kFirmwareVersion = "muse-min 0.3.0";
 constexpr int kProtocolVersion = 1;
 
 enum class CommandKind : uint8_t {
@@ -35,6 +35,7 @@ enum class CommandKind : uint8_t {
     Ping,
     Hello,
     RefMon,
+    Envelope,
 };
 
 struct Command {
@@ -44,6 +45,8 @@ struct Command {
     char text[16] = {0};     // string payload, e.g. the mode name
     float kp = 0.0f, ki = 0.0f, kd = 0.0f;
     bool has_kp = false, has_ki = false, has_kd = false;
+    float min_c = 0.0f, max_c = 0.0f;
+    bool has_min = false, has_max = false;
 };
 
 // False when the line is not a JSON object or carries no known "cmd".

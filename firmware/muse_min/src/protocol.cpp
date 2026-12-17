@@ -49,6 +49,7 @@ CommandKind kindFromName(const char *name) {
     if (strcmp(name, "ping") == 0) return CommandKind::Ping;
     if (strcmp(name, "hello") == 0) return CommandKind::Hello;
     if (strcmp(name, "refmon") == 0) return CommandKind::RefMon;
+    if (strcmp(name, "envelope") == 0) return CommandKind::Envelope;
     return CommandKind::Unknown;
 }
 
@@ -119,6 +120,12 @@ bool parseCommand(const char *line, Command &out) {
             } else if (strcmp(key, "kd") == 0) {
                 out.kd = value;
                 out.has_kd = true;
+            } else if (strcmp(key, "min") == 0) {
+                out.min_c = value;
+                out.has_min = true;
+            } else if (strcmp(key, "max") == 0) {
+                out.max_c = value;
+                out.has_max = true;
             }
         }
 
@@ -165,10 +172,13 @@ size_t formatStatus(char *buf, size_t size, const Controller &controller,
 
     if (at < size) {
         at += snprintf(buf + at, size - at,
+                       ",\"plate_min_c\":%.2f,\"plate_max_c\":%.2f"
                        ",\"mode\":\"%s\",\"armed\":%s,\"setpoint_c\":%.2f,"
                        "\"requested_pct\":%.2f,\"output_pct\":%.2f,"
                        "\"limit_pct\":%.2f,\"block\":\"%s\",\"block_mask\":%u,"
                        "\"kp\":%.4f,\"ki\":%.4f,\"kd\":%.4f",
+                       static_cast<double>(controller.limits().plate_min_c),
+                       static_cast<double>(controller.limits().plate_max_c),
                        Controller::modeName(controller.mode()),
                        controller.armed() ? "true" : "false",
                        static_cast<double>(controller.setpoint()),

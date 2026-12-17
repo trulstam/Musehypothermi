@@ -77,6 +77,7 @@ skrives til porten, så en logg kan leses maskinelt uten å filtrere bort fritek
 | `{"cmd":"limit","value":20}` | øvre pådrag i begge retninger |
 | `{"cmd":"gains","kp":2,"ki":0.1,"kd":0}` | regulatorparametre |
 | `{"cmd":"refmon","value":8192}` | slår på referansesjekken med forventet rå kode. `0` slår den av |
+| `{"cmd":"envelope","min":0,"max":35}` | arbeidsområde for platen i °C. Absoluttgrensene −10 og 50 kan ikke overstyres |
 
 Hver kommando besvares med `{"type":"ack","cmd":…,"accepted":true|false,"reason":…}`.
 En avvist kommando sier hvorfor. Et svar hører til kommandoen det nevner, så et
@@ -108,7 +109,10 @@ ganger i prosjektets historie, så den er låst med en test.
 ## Sikkerhetsregler i koden
 
 - Ved oppstart er systemet stoppet. Utgangen kan ikke drives før `arm`.
-- `arm` avvises hvis platemålingen er ugyldig, for gammel eller utenfor 5–45 °C.
+- `arm` avvises hvis platemålingen er ugyldig, for gammel eller utenfor arbeidsområdet.
+- Arbeidsområdet er 5–45 °C som standard. Gulvet på 5 °C er en dyregrense: en benkkjøring
+  uten dyr kan senke det med `envelope`, men aldri forbi −10 og 50 °C, som ligger fast i
+  koden. Under null rimer platen og følerne.
 - Enhver sperre nuller utgangen i samme steg, uten filtrering eller nedrampning.
 - Den harde grensen settes til slutt, etter all annen beregning, så en senket
   grense virker fra neste steg.

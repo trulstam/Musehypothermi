@@ -272,6 +272,33 @@ static void test_reference_blocks_the_output() {
     CHECK(c.update(300, goodPlate(25.0f, 300)) > 0.0f, "regulation resumes when it returns");
 }
 
+// The 5 C floor protects an animal on the plate. A bench run may lower it, but
+// never past the absolute envelope, which no command can reach.
+static void test_envelope_is_adjustable_within_absolute_limits() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.max_percent = 50.0f;
+    limits.plate_min_c = 0.0f;
+    c.setLimits(limits);
+    CHECK_NEAR(c.limits().plate_min_c, 0.0f, 1e-4f, "floor can be lowered to 0");
+    CHECK(c.arm(goodPlate(2.0f, 0), 0), "arming works below the default floor");
+    c.setMode(Mode::Manual);
+    c.setManualPercent(-15.0f);
+    CHECK_NEAR(c.update(100, goodPlate(2.0f, 100)), -15.0f, 0.01f, "runs at 2 C");
+
+    limits.plate_min_c = -50.0f;  // past the absolute limit
+    limits.plate_max_c = 200.0f;
+    c.setLimits(limits);
+    CHECK_NEAR(c.limits().plate_min_c, muse::kAbsolutePlateMinC, 1e-4f,
+               "floor is clamped to the absolute minimum");
+    CHECK_NEAR(c.limits().plate_max_c, muse::kAbsolutePlateMaxC, 1e-4f,
+               "ceiling is clamped to the absolute maximum");
+
+    CHECK(c.update(200, goodPlate(-20.0f, 200)) == 0.0f, "below the absolute floor blocks");
+    CHECK(c.block() == Block::PlateOutOfRange, "reason is the envelope");
+}
+
 static void test_protocol_parsing() {
     muse::Command cmd;
     CHECK(muse::parseCommand("{\"cmd\":\"setpoint\",\"value\":33.5}", cmd), "parses setpoint");
@@ -287,6 +314,12 @@ static void test_protocol_parsing() {
     CHECK(cmd.has_kp && cmd.has_ki && cmd.has_kd, "all three gains present");
 
     CHECK(!muse::parseCommand("not json", cmd), "rejects non-JSON");
+    CHECK(muse::parseCommand("{\"cmd\":\"envelope\",\"min\":0,\"max\":35}", cmd),
+          "parses envelope");
+    CHECK(cmd.kind == muse::CommandKind::Envelope && cmd.has_min && cmd.has_max,
+          "envelope carries both bounds");
+    CHECK_NEAR(cmd.max_c, 35.0f, 1e-4f, "envelope ceiling parsed");
+
     CHECK(muse::parseCommand("{\"cmd\":\"refmon\",\"value\":8192}", cmd), "parses refmon");
     CHECK(cmd.kind == muse::CommandKind::RefMon && cmd.has_value, "refmon carries its value");
 
@@ -333,6 +366,7 @@ static void test_status_reports_what_the_operator_needs() {
     CHECK(s.find("\"coolant_out_c\":20.100") != std::string::npos, "coolant outlet reported");
     CHECK(s.find("\"reference\":\"ok\"") != std::string::npos, "reference state reported");
     CHECK(s.find("\"reference_raw\":8192") != std::string::npos, "reference code reported");
+    CHECK(s.find("\"plate_min_c\":5.00") != std::string::npos, "envelope floor reported");
     CHECK(written < sizeof(buf) - 1, "the status line fits in the buffer");
 }
 
@@ -349,6 +383,7 @@ int main() {
     test_thermistor_validity();
     test_reference_monitor();
     test_reference_blocks_the_output();
+    test_envelope_is_adjustable_within_absolute_limits();
     test_protocol_parsing();
     test_status_reports_what_the_operator_needs();
 

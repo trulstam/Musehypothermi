@@ -220,6 +220,22 @@ static void handleLine(uint32_t now) {
             return;
         }
 
+        case muse::CommandKind::Envelope: {
+            // Operating envelope on the plate. The default floor of 5 C is an
+            // animal limit; a bench run without one may lower it. The absolute
+            // limits in control.h always win.
+            if (!command.has_min && !command.has_max) {
+                emit(muse::formatAck(out, sizeof(out), "envelope", false, "missing_min_max"));
+                return;
+            }
+            muse::Limits limits = controller.limits();
+            if (command.has_min) limits.plate_min_c = command.min_c;
+            if (command.has_max) limits.plate_max_c = command.max_c;
+            controller.setLimits(limits);
+            emit(muse::formatAck(out, sizeof(out), "envelope", true, ""));
+            return;
+        }
+
         case muse::CommandKind::RefMon: {
             // value = the raw code the divider gives with a good reference.
             // 0 disables the monitor, which then reports unknown.

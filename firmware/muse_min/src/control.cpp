@@ -92,6 +92,13 @@ void Controller::setGains(const PidGains &gains) {
 void Controller::setLimits(const Limits &limits) {
     limits_ = limits;
     if (limits_.max_percent < 0.0f) limits_.max_percent = 0.0f;
+
+    // The absolute envelope always wins, whatever the operator asked for.
+    limits_.plate_min_c = clampf(limits_.plate_min_c, kAbsolutePlateMinC, kAbsolutePlateMaxC);
+    limits_.plate_max_c = clampf(limits_.plate_max_c, kAbsolutePlateMinC, kAbsolutePlateMaxC);
+    if (limits_.plate_max_c < limits_.plate_min_c) {
+        limits_.plate_max_c = limits_.plate_min_c;
+    }
 }
 
 void Controller::heartbeat(uint32_t now_ms) {

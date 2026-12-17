@@ -48,6 +48,7 @@ CommandKind kindFromName(const char *name) {
     if (strcmp(name, "stream") == 0) return CommandKind::Stream;
     if (strcmp(name, "ping") == 0) return CommandKind::Ping;
     if (strcmp(name, "hello") == 0) return CommandKind::Hello;
+    if (strcmp(name, "refmon") == 0) return CommandKind::RefMon;
     return CommandKind::Unknown;
 }
 
@@ -150,6 +151,17 @@ size_t formatStatus(char *buf, size_t size, const Controller &controller,
                       snapshot.plate_age_ms);
     appendMeasurement(buf, size, at, "rectal", snapshot.rectal, snapshot.rectal_raw,
                       snapshot.rectal_age_ms);
+    appendMeasurement(buf, size, at, "coolant_in", snapshot.coolant_in,
+                      snapshot.coolant_in_raw, 0);
+    appendMeasurement(buf, size, at, "coolant_out", snapshot.coolant_out,
+                      snapshot.coolant_out_raw, 0);
+
+    if (at < size) {
+        at += snprintf(buf + at, size - at,
+                       ",\"reference\":\"%s\",\"reference_raw\":%d,\"reference_expected_raw\":%u",
+                       referenceStateName(snapshot.reference), snapshot.reference_raw,
+                       static_cast<unsigned>(snapshot.reference_expected_raw));
+    }
 
     if (at < size) {
         at += snprintf(buf + at, size - at,

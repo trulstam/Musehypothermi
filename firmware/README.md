@@ -12,6 +12,7 @@ er målt på benk.
 | `muse_min/muse_min.ino` | Arduino-limet: ADC, PWM, serieport, hovedløkke |
 | `muse_min/src/control.*` | Regulator og utgangsvokter. Ren C++, ingen Arduino-avhengighet |
 | `muse_min/src/thermistor.*` | Rå ADC-kode til temperatur, med gyldighet som eget felt |
+| `muse_min/src/reference.*` | Referansesjekk: oppdager at AREF mangler eller har flyttet seg |
 | `muse_min/src/protocol.*` | Linjeprotokollen, parser og formattering |
 | `../host_tests/run.sh` | Bygger og kjører vertstestene med g++. Krever ikke Arduino |
 | `../tools/muse_monitor.py` | PC-klient: strømmer status, logger jsonl, kjører stegtest |
@@ -45,6 +46,9 @@ Bekreft hver av disse mot kortet før du gir effekt.
 | --- | --- | --- |
 | Platetemperatur | A1 | 10 k termistor mot 4,096 V ekstern referanse |
 | Rektaltemperatur | A2 | samme målekjede. Måles og logges, styrer ikke regulatoren |
+| Kjølevann inn | A3 | måles og logges. Parameteren b i modellen avhenger av den |
+| Kjølevann ut | A4 | samme |
+| Referansesjekk | A5 | spenningsdeler fra en kjent skinne. Av til den er koblet |
 | PWM til DRI0041 | D6 | 500 Hz via `PwmOut` |
 | Retning IN3 | D4 | |
 | Retning IN4 | D5 | |
@@ -72,6 +76,7 @@ skrives til porten, så en logg kan leses maskinelt uten å filtrere bort fritek
 | `{"cmd":"manual","value":-10}` | fast pådrag i prosent, kun i manuell modus |
 | `{"cmd":"limit","value":20}` | øvre pådrag i begge retninger |
 | `{"cmd":"gains","kp":2,"ki":0.1,"kd":0}` | regulatorparametre |
+| `{"cmd":"refmon","value":8192}` | slår på referansesjekken med forventet rå kode. `0` slår den av |
 
 Hver kommando besvares med `{"type":"ack","cmd":…,"accepted":true|false,"reason":…}`.
 En avvist kommando sier hvorfor. Et svar hører til kommandoen det nevner, så et
@@ -84,6 +89,8 @@ Statuslinjen skiller mellom det regulatoren ba om og det som faktisk ble satt:
 | Felt | Betydning |
 | --- | --- |
 | `plate_c`, `rectal_c` | temperatur, eller `null` ved sensorfeil |
+| `coolant_in_c`, `coolant_out_c` | kjølevannets temperaturer, med egne gyldighetsfelt |
+| `reference`, `reference_raw` | referansesjekkens tilstand: `ok`, `out_of_window` eller `unknown` |
 | `plate_valid`, `rectal_valid` | gyldighet som eget felt, aldri kodet inn i verdien |
 | `plate_age_ms`, `rectal_age_ms` | alder siden siste gyldige måling |
 | `plate_raw`, `rectal_raw` | rå ADC-kode, bevart for etterprøving |
@@ -109,6 +116,23 @@ ganger i prosjektets historie, så den er låst med en test.
   sperren kan oppheves av seg selv når signalet er tilbake.
 - `stop` fjerner tillatelsen, så en ny start er en bevisst handling.
 - Standard øvre pådrag er 20 %. Hev det bevisst når kjølevannet er bekreftet.
+- Er referansesjekken på og utenfor vinduet, blokkeres utgangen og `arm` avvises.
+
+### Referansesjekken
+
+Alle temperaturer måles mot ADC-referansen. Står `AR_EXTERNAL` uten at 4,096 V
+faktisk er koblet til AREF, blir avlesningene feil uten å se feil: 17. desember
+2026 leste platen 2,38 °C med `plate_valid=true` mens den faktisk holdt 21,7 °C.
+
+Sjekken trenger en spenningsdeler fra en kjent skinne inn på A5. Med riktig
+referanse gir deleren alltid samme rå kode. Slå den på slik:
+
+1. Koble deleren, for eksempel to like motstander fra 3,3 V til jord, midtpunktet til A5.
+2. Les av `reference_raw` i statuslinjen med referansen på plass.
+3. Send den verdien tilbake: `{"cmd":"refmon","value":<avlest kode>}`.
+
+Deretter gir et avvik over omtrent 200 koder `block=reference_lost`, utgangen
+nulles, og `arm` avvises til referansen er tilbake.
 
 ## Benkprosedyre, første gang
 
@@ -118,5 +142,8 @@ ganger i prosjektets historie, så den er låst med en test.
    temperaturene er plausible, at `block` er `not_armed` og `output_pct` er 0.
 4. Mål utgangen med oscilloskop eller multimeter før Peltier kobles til.
    Bekreft 0 % ved oppstart, og i begge retninger etter et lite manuelt steg.
-5. Koble last og kjølevann. Kjør `--step -10 --seconds 120` og logg forløpet.
+5. Koble last og kjølevann. Kjør en sekvens og logg forløpet, for eksempel
+   `--sequence "0:30,-15:180,0:180,15:180" --limit 15 --run-id C1 --flow midt`.
+   Metadata som `--run-id`, `--flow`, `--coolant-c`, `--mass-g` og `--calibration`
+   skrives som egen linje i loggen, slik at filen står alene.
 6. Først da gir det mening å se på regulatorparametrene.

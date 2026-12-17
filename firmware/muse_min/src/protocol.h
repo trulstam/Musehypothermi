@@ -14,10 +14,11 @@
 #include <stdint.h>
 
 #include "control.h"
+#include "reference.h"
 
 namespace muse {
 
-constexpr const char *kFirmwareVersion = "muse-min 0.1.0";
+constexpr const char *kFirmwareVersion = "muse-min 0.2.0";
 constexpr int kProtocolVersion = 1;
 
 enum class CommandKind : uint8_t {
@@ -33,6 +34,7 @@ enum class CommandKind : uint8_t {
     Stream,
     Ping,
     Hello,
+    RefMon,
 };
 
 struct Command {
@@ -55,6 +57,18 @@ struct Snapshot {
     int rectal_raw = -1;
     uint32_t plate_age_ms = 0;
     uint32_t rectal_age_ms = 0;
+
+    // Coolant circuit: measured and reported, never part of the control loop.
+    // The parameter b in the thermal model depends on these two.
+    Measurement coolant_in;
+    Measurement coolant_out;
+    int coolant_in_raw = -1;
+    int coolant_out_raw = -1;
+
+    ReferenceState reference = ReferenceState::Unknown;
+    int reference_raw = -1;
+    uint16_t reference_expected_raw = 0;
+
     bool simulated = false;
 };
 

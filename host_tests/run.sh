@@ -8,6 +8,7 @@ g++ -std=c++17 -Wall -Wextra -O1 \
   "$here/test_control.cpp" \
   "$here/../firmware/muse_min/src/control.cpp" \
   "$here/../firmware/muse_min/src/protocol.cpp" \
+  "$here/../firmware/muse_min/src/reference.cpp" \
   "$here/../firmware/muse_min/src/thermistor.cpp" \
   -o "$out/test_control"
 "$out/test_control"

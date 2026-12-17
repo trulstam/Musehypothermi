@@ -33,6 +33,7 @@ enum class Block : uint8_t {
     PlateInvalid,     // plate sensor reports a fault
     PlateStale,       // no fresh plate reading
     PlateOutOfRange,  // plate outside the hard envelope
+    ReferenceLost,    // ADC reference check failed: every reading is suspect
     HeartbeatLost,    // supervising PC went quiet
     ModeOff,          // operator selected Off
 };
@@ -65,6 +66,11 @@ public:
     void setGains(const PidGains &gains);
     void setLimits(const Limits &limits);
     void heartbeat(uint32_t now_ms);
+
+    // The ADC reference monitor. false blocks the output, because a moved
+    // reference makes every temperature wrong without looking wrong.
+    void setReferenceOk(bool ok) { reference_ok_ = ok; }
+    bool referenceOk() const { return reference_ok_; }
 
     // Control step. Returns the percent that must be applied to the hardware;
     // the caller applies it verbatim and never scales or filters it further.
@@ -109,6 +115,7 @@ private:
     bool have_last_error_ = false;
     uint32_t last_update_ms_ = 0;
     uint32_t last_heartbeat_ms_ = 0;
+    bool reference_ok_ = true;  // unknown counts as usable; see reference.h
 };
 
 }  // namespace muse

@@ -40,6 +40,7 @@ void Controller::reset(uint32_t now_ms) {
 bool Controller::arm(const Measurement &plate, uint32_t now_ms) {
     // Arming is refused while the measurement the regulator depends on is
     // missing, so the operator cannot enable an actuator we cannot supervise.
+    if (!reference_ok_) return false;
     if (!plate.valid) return false;
     if (elapsedAtLeast(now_ms, plate.stamp_ms, limits_.max_age_ms)) return false;
     if (plate.value_c < limits_.plate_min_c || plate.value_c > limits_.plate_max_c) {
@@ -119,6 +120,7 @@ Block Controller::evaluate(uint32_t now_ms, const Measurement &plate) {
         (plate.value_c < limits_.plate_min_c || plate.value_c > limits_.plate_max_c)) {
         note(Block::PlateOutOfRange);
     }
+    if (!reference_ok_) note(Block::ReferenceLost);
     if (limits_.heartbeat_ms > 0 &&
         elapsedAtLeast(now_ms, last_heartbeat_ms_, limits_.heartbeat_ms)) {
         note(Block::HeartbeatLost);
@@ -185,6 +187,7 @@ const char *Controller::blockName(Block block) {
         case Block::PlateInvalid: return "plate_invalid";
         case Block::PlateStale: return "plate_stale";
         case Block::PlateOutOfRange: return "plate_out_of_range";
+        case Block::ReferenceLost: return "reference_lost";
         case Block::HeartbeatLost: return "heartbeat_lost";
         case Block::ModeOff: return "mode_off";
     }

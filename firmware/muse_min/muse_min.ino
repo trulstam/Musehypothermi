@@ -14,12 +14,16 @@
 
 #include "src/control.h"
 #include "src/protocol.h"
+#include "src/reference.h"
 #include "src/thermistor.h"
 
 // --- Wiring ---------------------------------------------------------------
 // Confirm every one of these against the actual board before driving power.
 static constexpr uint8_t kPlatePin = A1;
 static constexpr uint8_t kRectalPin = A2;
+static constexpr uint8_t kCoolantInPin = A3;   // coolant into the cold side
+static constexpr uint8_t kCoolantOutPin = A4;  // coolant out of the cold side
+static constexpr uint8_t kReferencePin = A5;   // resistor divider, see src/reference.h
 static constexpr uint8_t kPwmPin = D6;      // DRI0041 enable / speed
 static constexpr uint8_t kDirPinIn3 = 4;    // H-bridge direction
 static constexpr uint8_t kDirPinIn4 = 5;
@@ -40,8 +44,17 @@ static PwmOut plantPwm(kPwmPin);
 
 static muse::Measurement plate;
 static muse::Measurement rectal;
+static muse::Measurement coolantIn;
+static muse::Measurement coolantOut;
 static int plateRaw = -1;
 static int rectalRaw = -1;
+static int coolantInRaw = -1;
+static int coolantOutRaw = -1;
+
+// Disabled until the divider is wired: enable it with {"cmd":"refmon","value":<raw>}.
+static muse::ReferenceConfig referenceConfig;
+static muse::ReferenceState referenceState = muse::ReferenceState::Unknown;
+static int referenceRaw = -1;
 
 static uint32_t lastSensorMs = 0;
 static uint32_t lastControlMs = 0;
@@ -50,7 +63,7 @@ static uint32_t streamPeriodMs = 0;  // 0 = streaming off
 
 static char line[192];
 static size_t lineLen = 0;
-static char out[768];
+static char out[1024];
 
 #if MUSE_SIMULATE
 static float simPlateC = 22.0f;
@@ -92,6 +105,8 @@ static void readSensors(uint32_t now) {
     rectalRaw = -1;
     plate = muse::Measurement{simPlateC, true, now};
     rectal = muse::Measurement{simRectalC, true, now};
+    coolantIn = muse::Measurement{20.0f, true, now};
+    coolantOut = muse::Measurement{20.5f, true, now};
 #else
     plateRaw = analogRead(kPlatePin);
     rectalRaw = analogRead(kRectalPin);
@@ -104,6 +119,15 @@ static void readSensors(uint32_t now) {
     else plate.valid = false;
     if (newRectal.valid) rectal = newRectal;
     else rectal.valid = false;
+
+    coolantInRaw = analogRead(kCoolantInPin);
+    coolantOutRaw = analogRead(kCoolantOutPin);
+    coolantIn = muse::readThermistor(thermistor, coolantInRaw, now);
+    coolantOut = muse::readThermistor(thermistor, coolantOutRaw, now);
+
+    referenceRaw = analogRead(kReferencePin);
+    referenceState = muse::checkReference(referenceConfig, referenceRaw);
+    controller.setReferenceOk(referenceState != muse::ReferenceState::OutOfWindow);
 #endif
 }
 
@@ -116,6 +140,13 @@ static void sendStatus(uint32_t now) {
     snapshot.rectal_raw = rectalRaw;
     snapshot.plate_age_ms = now - plate.stamp_ms;
     snapshot.rectal_age_ms = now - rectal.stamp_ms;
+    snapshot.coolant_in = coolantIn;
+    snapshot.coolant_out = coolantOut;
+    snapshot.coolant_in_raw = coolantInRaw;
+    snapshot.coolant_out_raw = coolantOutRaw;
+    snapshot.reference = referenceState;
+    snapshot.reference_raw = referenceRaw;
+    snapshot.reference_expected_raw = referenceConfig.expected_raw;
     snapshot.simulated = MUSE_SIMULATE;
     emit(muse::formatStatus(out, sizeof(out), controller, snapshot));
 }
@@ -186,6 +217,23 @@ static void handleLine(uint32_t now) {
                 controller.setLimits(limits);
             }
             emit(muse::formatAck(out, sizeof(out), "limit", ok, ok ? "" : "out_of_range"));
+            return;
+        }
+
+        case muse::CommandKind::RefMon: {
+            // value = the raw code the divider gives with a good reference.
+            // 0 disables the monitor, which then reports unknown.
+            const bool ok = command.has_value && command.value >= 0.0f &&
+                            command.value <= 16383.0f;
+            if (ok) {
+                referenceConfig.expected_raw = static_cast<uint16_t>(command.value);
+                referenceConfig.enabled = command.value > 0.0f;
+                if (!referenceConfig.enabled) {
+                    referenceState = muse::ReferenceState::Unknown;
+                    controller.setReferenceOk(true);
+                }
+            }
+            emit(muse::formatAck(out, sizeof(out), "refmon", ok, ok ? "" : "out_of_range"));
             return;
         }
 

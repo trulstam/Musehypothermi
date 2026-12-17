@@ -10,6 +10,8 @@ Examples
     python3 tools/muse_monitor.py -p /dev/ttyACM0 --watch 20
     python3 tools/muse_monitor.py -p /dev/ttyACM0 --cmd '{"cmd":"status"}'
     python3 tools/muse_monitor.py -p /dev/ttyACM0 --step -10 --seconds 60
+    python3 tools/muse_monitor.py -p /dev/ttyACM0 --sequence "0:30,-15:180,0:180,15:180" \
+        --limit 15 --run-id C1 --flow "midt" --coolant-c 20 --note "uten last"
 
 The --step run is a characterisation: it arms the controller, holds a fixed
 output percent for a while in manual mode, then stops. It never regulates, so
@@ -39,11 +41,18 @@ def find_ports() -> list:
 
 
 class Link:
-    def __init__(self, port: str, baud: int, log_path: Optional[pathlib.Path]):
+    def __init__(self, port: str, baud: int, log_path: Optional[pathlib.Path],
+                 metadata: Optional[Dict[str, Any]] = None):
         self.ser = serial.Serial(port, baud, timeout=0.2)
         self.log = log_path.open("a", encoding="utf-8") if log_path else None
         time.sleep(2.0)  # the R4 resets when the port opens
         self.ser.reset_input_buffer()
+        if self.log and metadata:
+            # One metadata record per run, so the file stands on its own: which
+            # run this is, what was connected, and which calibration it rests on.
+            self.log.write(json.dumps({"host_time": time.time(), "dir": "meta",
+                                      "meta": metadata}) + "\n")
+            self.log.flush()
 
     def close(self) -> None:
         try:
@@ -102,6 +111,62 @@ def describe(message: Dict[str, Any]) -> str:
     return json.dumps(message, ensure_ascii=False)
 
 
+def run_sequence(link: Link, phases: list, limit: float, hz: float,
+                 abort_below_c: float, abort_above_c: float) -> None:
+    """Hold a list of (percent, seconds) phases in manual mode, then stop.
+
+    This is the shape every characterisation run in the test plan needs: settle,
+    step, return, step the other way, stop. The output limit is set first, and
+    nothing in the sequence may exceed it.
+    """
+    peak = max(abs(p) for p, _ in phases) if phases else 0.0
+    if peak > limit:
+        raise SystemExit(f"Sekvensen ber om {peak:.1f} %, men grensen er {limit:.1f} %.")
+
+    print(f"Sekvens: {phases}, grense {limit:.1f} %. Ctrl-C stopper og nuller utgangen.")
+    link.send({"cmd": "limit", "value": limit})
+    link.send({"cmd": "stream", "value": hz})
+    link.send({"cmd": "arm"})
+    link.send({"cmd": "mode", "value": "manual"})
+
+    last_ping = 0.0
+    try:
+        for percent, seconds in phases:
+            print(f"--- {percent:+.1f} % i {seconds:.0f} s")
+            link.send({"cmd": "manual", "value": percent})
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                if time.time() - last_ping > 1.0:
+                    link.send({"cmd": "ping"})
+                    last_ping = time.time()
+                for message in link.poll():
+                    print(describe(message))
+                    plate = message.get("plate_c")
+                    if isinstance(plate, (int, float)):
+                        if plate < abort_below_c or plate > abort_above_c:
+                            print(f"AVBRYTER: platen er {plate:.2f} °C.")
+                            return
+                    if message.get("type") == "status" and message.get("plate_valid") is False:
+                        print("AVBRYTER: platemålingen er ugyldig.")
+                        return
+                time.sleep(0.05)
+    finally:
+        link.send({"cmd": "stop"})
+        time.sleep(0.5)
+        for message in link.poll():
+            print(describe(message))
+
+
+def parse_phases(text: str) -> list:
+    phases = []
+    for part in text.split(","):
+        percent, _, seconds = part.strip().partition(":")
+        if not seconds:
+            raise SystemExit(f"Ugyldig fase: {part!r}. Bruk formen prosent:sekunder.")
+        phases.append((float(percent), float(seconds)))
+    return phases
+
+
 def watch(link: Link, seconds: float, hz: float) -> None:
     link.send({"cmd": "hello"})
     link.send({"cmd": "stream", "value": hz})
@@ -155,6 +220,19 @@ def main() -> int:
     parser.add_argument("--seconds", type=float, default=60.0, help="varighet for --step")
     parser.add_argument("--limit", type=float, default=20.0, help="øvre pådrag som settes først")
     parser.add_argument("--hz", type=float, default=5.0, help="statusfrekvens")
+    parser.add_argument("--sequence", metavar="P:S,...",
+                        help="faser som prosent:sekunder, f.eks. \"0:30,-15:180,0:180\"")
+    parser.add_argument("--abort-below", type=float, default=5.0,
+                        help="avbryt hvis platen går under denne temperaturen")
+    parser.add_argument("--abort-above", type=float, default=40.0,
+                        help="avbryt hvis platen går over denne temperaturen")
+    parser.add_argument("--run-id", help="kjøringens navn, f.eks. B3 eller C6")
+    parser.add_argument("--flow", help="flow-innstilling, f.eks. lav, midt, hoy eller l/min")
+    parser.add_argument("--coolant-c", type=float, help="kjølevannets inntakstemperatur")
+    parser.add_argument("--ambient-c", type=float, help="romtemperatur")
+    parser.add_argument("--mass-g", type=float, help="fantomets veide masse i gram")
+    parser.add_argument("--calibration", help="kalibrerings-ID som verdiene hviler på")
+    parser.add_argument("--note", help="fri merknad om oppsettet")
     args = parser.parse_args()
 
     if args.list:
@@ -170,13 +248,29 @@ def main() -> int:
         log_path = pathlib.Path(args.log)
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    link = Link(args.port, args.baud, log_path)
+    metadata = {key: value for key, value in {
+        "run_id": args.run_id,
+        "flow": args.flow,
+        "coolant_c": args.coolant_c,
+        "ambient_c": args.ambient_c,
+        "mass_g": args.mass_g,
+        "calibration": args.calibration,
+        "note": args.note,
+        "sequence": args.sequence,
+        "limit_pct": args.limit,
+        "port": args.port,
+    }.items() if value is not None}
+
+    link = Link(args.port, args.baud, log_path, metadata)
     try:
         if args.cmd:
             link.send(json.loads(args.cmd))
             time.sleep(0.4)
             for message in link.poll():
                 print(describe(message))
+        elif args.sequence:
+            run_sequence(link, parse_phases(args.sequence), args.limit, args.hz,
+                        args.abort_below, args.abort_above)
         elif args.step is not None:
             step_test(link, args.step, args.seconds, args.limit, args.hz)
         else:

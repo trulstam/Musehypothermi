@@ -12,6 +12,7 @@
 
 #include "../firmware/muse_min/src/control.h"
 #include "../firmware/muse_min/src/protocol.h"
+#include "../firmware/muse_min/src/reference.h"
 #include "../firmware/muse_min/src/thermistor.h"
 
 static int failures = 0;
@@ -229,6 +230,48 @@ static void test_thermistor_validity() {
     CHECK(nominal.stamp_ms == 500, "the measurement carries its timestamp");
 }
 
+// Regression, 17 December 2026: AREF was not connected while the code asked
+// for an external reference. The plate read 2.38 C and reported valid=true;
+// the real temperature was 21.7 C. A moved reference must block the output.
+static void test_reference_monitor() {
+    muse::ReferenceConfig config;
+    CHECK(muse::checkReference(config, 8000) == muse::ReferenceState::Unknown,
+          "a disabled monitor cannot tell");
+
+    config.enabled = true;
+    config.expected_raw = 8192;
+    config.tolerance_raw = 200;
+    CHECK(muse::checkReference(config, 8192) == muse::ReferenceState::Ok, "centre is ok");
+    CHECK(muse::checkReference(config, 8392) == muse::ReferenceState::Ok, "edge is ok");
+    CHECK(muse::checkReference(config, 8393) == muse::ReferenceState::OutOfWindow,
+          "just past the edge fails");
+    CHECK(muse::checkReference(config, 0) == muse::ReferenceState::OutOfWindow,
+          "a floating pin fails");
+    CHECK(muse::checkReference(config, 16383) == muse::ReferenceState::OutOfWindow,
+          "full scale fails");
+}
+
+static void test_reference_blocks_the_output() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.max_percent = 50.0f;
+    c.setLimits(limits);
+    CHECK(c.arm(goodPlate(25.0f, 0), 0), "armed with a good reference");
+    c.setMode(Mode::Pid);
+    c.setSetpoint(30.0f);
+    CHECK(c.update(100, goodPlate(25.0f, 100)) > 0.0f, "driving before the reference moves");
+
+    // The plate still reads a plausible value: only the reference check knows.
+    c.setReferenceOk(false);
+    CHECK(c.update(200, goodPlate(25.0f, 200)) == 0.0f, "a lost reference zeroes the output");
+    CHECK(c.block() == Block::ReferenceLost, "reason is the lost reference");
+    CHECK(!c.arm(goodPlate(25.0f, 200), 200), "arming is refused while the reference is lost");
+
+    c.setReferenceOk(true);
+    CHECK(c.update(300, goodPlate(25.0f, 300)) > 0.0f, "regulation resumes when it returns");
+}
+
 static void test_protocol_parsing() {
     muse::Command cmd;
     CHECK(muse::parseCommand("{\"cmd\":\"setpoint\",\"value\":33.5}", cmd), "parses setpoint");
@@ -244,6 +287,9 @@ static void test_protocol_parsing() {
     CHECK(cmd.has_kp && cmd.has_ki && cmd.has_kd, "all three gains present");
 
     CHECK(!muse::parseCommand("not json", cmd), "rejects non-JSON");
+    CHECK(muse::parseCommand("{\"cmd\":\"refmon\",\"value\":8192}", cmd), "parses refmon");
+    CHECK(cmd.kind == muse::CommandKind::RefMon && cmd.has_value, "refmon carries its value");
+
     CHECK(!muse::parseCommand("{\"cmd\":\"fly\"}", cmd), "rejects unknown commands");
     CHECK(!muse::parseCommand("{\"value\":1}", cmd), "rejects a line with no cmd");
 }
@@ -264,8 +310,15 @@ static void test_status_reports_what_the_operator_needs() {
     snap.rectal_raw = 16383;
     snap.plate_age_ms = 0;
     snap.rectal_age_ms = 100;
+    snap.coolant_in = goodPlate(19.5f, 100);
+    snap.coolant_out = goodPlate(20.1f, 100);
+    snap.coolant_in_raw = 9000;
+    snap.coolant_out_raw = 8950;
+    snap.reference = muse::ReferenceState::Ok;
+    snap.reference_raw = 8192;
+    snap.reference_expected_raw = 8192;
 
-    char buf[768];
+    char buf[1024];
     const size_t written = muse::formatStatus(buf, sizeof(buf), c, snap);
     const std::string s(buf, written);
     CHECK(s.find("\"plate_valid\":true") != std::string::npos, "plate validity reported");
@@ -276,6 +329,11 @@ static void test_status_reports_what_the_operator_needs() {
     CHECK(s.find("\"block\"") != std::string::npos, "block reason reported");
     CHECK(s.find("\"plate_raw\":8000") != std::string::npos, "raw ADC code preserved");
     CHECK(s.find(muse::kFirmwareVersion) != std::string::npos, "firmware version reported");
+    CHECK(s.find("\"coolant_in_c\":19.500") != std::string::npos, "coolant inlet reported");
+    CHECK(s.find("\"coolant_out_c\":20.100") != std::string::npos, "coolant outlet reported");
+    CHECK(s.find("\"reference\":\"ok\"") != std::string::npos, "reference state reported");
+    CHECK(s.find("\"reference_raw\":8192") != std::string::npos, "reference code reported");
+    CHECK(written < sizeof(buf) - 1, "the status line fits in the buffer");
 }
 
 int main() {
@@ -289,6 +347,8 @@ int main() {
     test_sign_convention();
     test_integral_does_not_wind_up();
     test_thermistor_validity();
+    test_reference_monitor();
+    test_reference_blocks_the_output();
     test_protocol_parsing();
     test_status_reports_what_the_operator_needs();
 

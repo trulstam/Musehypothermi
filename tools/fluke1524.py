@@ -27,6 +27,15 @@ BAUD = 9600
 RESPONSE_TIMEOUT_S = 3.0
 #: Leave the instrument a moment between requests rather than asking flat out.
 REQUEST_GAP_S = 0.1
+#: The instrument measures about once a second; the serial port hands back the
+#: latest measurement in 0.1 to 0.4 s, so polling faster only repeats a value.
+UPDATE_PERIOD_S = 1.0
+#: Readings this soon after the poller starts are marked `warmup`. A 1524 that
+#: has just powered up stays silent a while and then answers `0.000` a few
+#: times before real values arrive. Those must not enter a calibration curve —
+#: and they cannot simply be dropped as zeros, because 0.000 is exactly what an
+#: ice bath reads.
+WARMUP_S = 15.0
 
 _NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
 
@@ -46,10 +55,17 @@ def parse_reading(text: str) -> Optional[Dict[str, Any]]:
     match = _NUMBER.search(text)
     if not match:
         return {"valid": False, "raw": text}
-    unit = None
     tail = text[match.end():].strip(" ,\t")
-    if tail[:1].upper() in ("C", "F", "K"):
-        unit = tail[:1].upper()
+    unit = None
+    if tail:
+        head, rest = tail[0].upper(), tail[1:].strip(" ,\t")
+        if head in ("C", "F", "K") and not rest:
+            unit = head
+        else:
+            # A word after the number is a fault flag, not a unit. An empty
+            # channel answers `0.0,OL`: the number is a placeholder, so taking
+            # it would log zero degrees for a probe that is not there.
+            return {"valid": False, "raw": text}
     return {"valid": True, "value": float(match.group()), "unit": unit, "raw": text}
 
 
@@ -61,7 +77,7 @@ class Poller:
     """
 
     def __init__(self, port: Any, channels: Optional[List[int]] = None,
-                 terminator: bytes = b"\r\n"):
+                 terminator: bytes = b"\r\n", warmup_s: float = WARMUP_S):
         self.port = port
         self.channels = list(channels) if channels else [1]
         self.terminator = terminator
@@ -70,6 +86,8 @@ class Poller:
         self._pending: Optional[int] = None
         self._sent_at = 0.0
         self._idle_until = 0.0
+        self.warmup_s = warmup_s
+        self._started: Optional[float] = None
         self.timeouts = 0
 
     def command(self, text: str) -> None:
@@ -93,6 +111,9 @@ class Poller:
     def tick(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         """Advance the exchange. Returns the readings that completed just now."""
         now = time.time() if now is None else now
+        if self._started is None:
+            self._started = now
+        warming = now - self._started < self.warmup_s
         readings = []
 
         for line in self._lines():
@@ -101,6 +122,8 @@ class Poller:
                 continue
             reading["channel"] = self._pending
             reading["host_time"] = now
+            if warming:
+                reading["warmup"] = True
             readings.append(reading)
             self._pending = None
             self._idle_until = now + REQUEST_GAP_S
@@ -109,8 +132,12 @@ class Poller:
             # No answer. Report it rather than hang: a silent reference channel
             # must not look like a missing sample in the log.
             self.timeouts += 1
-            readings.append({"channel": self._pending, "valid": False,
-                             "raw": "", "error": "timeout", "host_time": now})
+            timeout_reading = {"channel": self._pending, "valid": False,
+                               "raw": "", "error": "timeout", "host_time": now}
+            if warming:
+                # Silence right after power-up is normal, not a dead line.
+                timeout_reading["warmup"] = True
+            readings.append(timeout_reading)
             self._pending = None
             self._idle_until = now + REQUEST_GAP_S
 
@@ -126,14 +153,32 @@ class Poller:
 
 def describe(reading: Dict[str, Any]) -> str:
     channel = reading.get("channel")
+    mark = " (oppvarming)" if reading.get("warmup") else ""
     if not reading.get("valid"):
         why = reading.get("error") or reading.get("raw") or "ingen verdi"
-        return f"ref{channel}: FEIL ({why})"
+        return f"ref{channel}: FEIL ({why}){mark}"
     unit = reading.get("unit") or "C"
-    return f"ref{channel}: {reading['value']:8.3f} °{unit}"
+    return f"ref{channel}: {reading['value']:8.3f} °{unit}{mark}"
 
 
-def open_port(device: str, baud: int = BAUD):
+def open_port(device: str, baud: int = BAUD, control_lines: bool = False):
+    """Open the port with DTR and RTS held low unless asked otherwise.
+
+    The link is three-wire, so the control lines carry nothing; some
+    instruments reset when they are asserted. pyserial raises them on open, so
+    they are cleared before the port is opened, not after.
+    """
     import serial  # imported here so the module stays testable without pyserial
 
-    return serial.Serial(device, baud, bytesize=8, parity="N", stopbits=1, timeout=0)
+    port = serial.Serial()
+    port.port = device
+    port.baudrate = baud
+    port.bytesize = 8
+    port.parity = "N"
+    port.stopbits = 1
+    port.timeout = 0
+    if not control_lines:
+        port.dtr = False
+        port.rts = False
+    port.open()
+    return port

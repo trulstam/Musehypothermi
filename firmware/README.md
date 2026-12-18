@@ -159,11 +159,19 @@ Instrumentet er den kalibrerte referansen all temperaturkalibrering hviler på.
 Det snakker SCPI over RS-232 på minijack-porten: 9600 baud, 8N1. En DB9-kabel
 følger med, så PC-en trenger en USB-til-seriell-adapter.
 
-Det har ingen strømmemodus, og en avlesning tar omtrent ett sekund per kanal.
-`tools/fluke1524.py` er derfor en tilstandsmaskin, ikke en blokkerende lesing:
-den sender én `READ? <kanal>` når linja er ledig, tømmer det som har kommet, og
-leverer en avlesning først når hele linja er inne. Platesløyfa logger på 5 til
-10 Hz og skal aldri stoppe opp i et helt sekund mens referansen svarer.
+Det har ingen strømmemodus, så avlesningene polles. `tools/fluke1524.py` er en
+tilstandsmaskin, ikke en blokkerende lesing: den sender én `READ? <kanal>` når
+linja er ledig, tømmer det som har kommet, og leverer en avlesning først når
+hele linja er inne. Platesløyfa logger på 5 til 10 Hz og skal aldri stoppe opp
+mens referansen svarer.
+
+Målt mot instrumentet 18.12.2026: det svarer på 0,1 til 0,4 sekunder med siste
+måling, men måler bare omtrent én gang i sekundet. Polling raskere enn 1 Hz gir
+altså samme verdi om igjen, ikke mer informasjon.
+
+Instrumentet avslutter svarene med `\r` alene, uten linjeskift. En vanlig
+`readline()` venter derfor til tidsavbruddet hver eneste gang. Klienten deler
+linjer på både `\r` og `\n`, så den går klar av det.
 
 Begge loggene havner i samme fil, med `dir: "ref"` på referanseavlesningene og
 PC-klokka som felles tidsstempel. Da slipper vi å synkronisere to logger i
@@ -174,9 +182,19 @@ python3 tools/muse_monitor.py -p <PORT> --ref-port <REF-PORT> --ref-channels 1 \
     --sequence "0:30,-15:180,0:180" --limit 15 --run-id A3
 ```
 
-To ting instrumentet selv setter grenser for. Termopar virker bare på kanal 1,
-så den kalibrerte proben og et termopar kan ikke leses samtidig. Og en kanal
-som er utenfor område eller har brudd svarer med et ord uten tall, for
-eksempel `OL`; det logges som ugyldig, aldri som null grader. Tier kanalen
-helt, logges det som `error: "timeout"` etter tre sekunder, slik at taushet
-ikke ser ut som en manglende prøve.
+Tre ting instrumentet selv setter grenser for. Termopar virker bare på kanal 1,
+så den kalibrerte proben og et termopar kan ikke leses samtidig.
+
+En kanal uten probe svarer `0.0,OL`, altså et tall fulgt av et flagg. Et tall
+med et ord etter seg logges som ugyldig, for her er tallet en plassholder.
+Tier kanalen helt, logges det som `error: "timeout"` etter tre sekunder, slik
+at taushet ikke ser ut som en manglende prøve.
+
+Og et instrument som nettopp er slått på er stille en stund og sender så noen
+`0.000` før ekte verdier kommer. De kan ikke bare forkastes som nuller, for
+0,000 °C er nøyaktig det et isbad leser, og isbadet er lavpunktet i hele
+kalibreringen. Avlesningene de første femten sekundene merkes derfor med
+`warmup`, slik at de logges, men holdes utenfor kalibreringskurven.
+
+Porten åpnes med DTR og RTS lave. Forbindelsen er tretråds, så styrelinjene
+bærer ingenting, men noen instrumenter nullstiller seg når de settes høye.

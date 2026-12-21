@@ -319,8 +319,7 @@ static void handleLine(uint32_t now) {
                 emit(muse::formatAck(out, sizeof(out), "rectalfloor", false, "missing_value"));
                 return;
             }
-            const bool ok = command.value <= muse::kRectalFloorOff ||
-                            (command.value >= 0.0f && command.value <= 45.0f);
+            const bool ok = muse::rectalFloorAcceptable(command.value);
             if (ok) {
                 muse::Limits limits = controller.limits();
                 limits.rectal_min_c = command.value <= muse::kRectalFloorOff
@@ -328,7 +327,8 @@ static void handleLine(uint32_t now) {
                                           : command.value;
                 controller.setLimits(limits);
             }
-            emit(muse::formatAck(out, sizeof(out), "rectalfloor", ok, ok ? "" : "out_of_range"));
+            emit(muse::formatAck(out, sizeof(out), "rectalfloor", ok,
+                                 ok ? "" : "below_animal_limit_or_out_of_range"));
             return;
         }
 

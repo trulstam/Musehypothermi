@@ -51,6 +51,21 @@ constexpr float kAbsolutePlateMaxC = 50.0f;
 // arm without one.
 constexpr float kRectalFloorOff = -100.0f;
 
+// The animal's absolute core limit, 14 C, given by Truls on 21 December 2026.
+// A floor below this is not a protection anyone would want, so the firmware
+// refuses to store one: the floor may be off, or it may be at or above 14.
+// Bench work is unaffected, since a run without an animal sets no floor at all.
+constexpr float kRectalFloorMinC = 14.0f;
+constexpr float kRectalFloorMaxC = 45.0f;
+
+// Whether a floor may be stored at all. Lives here rather than in the sketch so
+// it can be tested: the sketch is glue, and a rule that decides whether an
+// animal is protected does not belong in glue.
+constexpr bool rectalFloorAcceptable(float celsius) {
+    return celsius <= kRectalFloorOff ||
+           (celsius >= kRectalFloorMinC && celsius <= kRectalFloorMaxC);
+}
+
 struct Limits {
     float max_percent = 20.0f;     // authority in both directions
     // Operating envelope on the plate measurement. The default floor protects

@@ -256,6 +256,56 @@ void test_cascade_rewarms() {
                 static_cast<double>(run.max_plate_setpoint_c));
 }
 
+// The floor Truls will actually use. The animal's absolute core limit is 14 C,
+// so the question is how far above it the floor has to sit for the coast not to
+// cross it. The answer turned out to be: much less than the 30 C case suggested.
+// A plate that holds a core at 14 in a 21-degree room sits at 12.6 C, below the
+// core, so the plate barely has to reverse. A plate holding a core at 30 has to
+// reach 35.4, a five-degree reversal through eleven seconds of dead time. Deep
+// floors are far more forgiving than mild ones, which is the opposite of what
+// the earlier floor test implied.
+void test_the_floor_truls_set_holds_above_the_animal_limit() {
+    const float animal_limit_c = 14.0f;
+    float worst = 1000.0f;
+    // The twelve core nodes part D might measure.
+    for (float coupling : {0.04f, 0.1f, 0.3f, 0.6f}) {
+        for (float capacity : {52.0f, 104.0f, 208.0f}) {
+            Plant plant;
+            Limits limits = benchLimits();
+            limits.max_percent = 40.0f;
+            Controller controller = makeController(16.0f, limits);
+            CHECK(controller.arm(Measurement{plant.plate_c, true, 0}, 0), "armed");
+            controller.setSetpoint(5.0f);  // ask for far below the floor
+
+            uint32_t now = 0;
+            for (int i = 0; i < 6 * 3600; ++i) {
+                now += 1000;
+                const float percent = controller.update(
+                    now, Measurement{plant.plate_c, true, now},
+                    Measurement{plant.core_c, true, now});
+                plant.pipeline.push_back(percent);
+                float applied = 0.0f;
+                if (plant.pipeline.size() > static_cast<size_t>(kDeadTimeS)) {
+                    applied = plant.pipeline.front();
+                    plant.pipeline.pop_front();
+                }
+                const float gain = applied >= 0.0f ? kGainHeatPerPct : kGainCoolPerPct;
+                plant.plate_c += (kRoomC + gain * applied - plant.plate_c) / kPlateTauS;
+                plant.core_c += (coupling * (plant.plate_c - plant.core_c) +
+                                 kCoreToRoomW * (kRoomC - plant.core_c)) / capacity;
+                if (plant.core_c < worst) worst = plant.core_c;
+            }
+        }
+    }
+    CHECK(worst > animal_limit_c,
+          "a 16 C floor keeps every modelled animal above the 14 C limit");
+    CHECK(worst > animal_limit_c + 1.0f,
+          "with at least a degree to spare, since the core node is still an estimate");
+    std::printf("  16 C floor against twelve core nodes: coldest core %.2f C, "
+                "%.2f C above the 14 C animal limit\n",
+                static_cast<double>(worst), static_cast<double>(worst - animal_limit_c));
+}
+
 // A plate envelope that cannot reach the target must fail by not getting there,
 // not by winding up and then lurching when the envelope is widened.
 void test_envelope_bounds_what_the_loop_can_ask_for() {
@@ -304,6 +354,7 @@ int main() {
     test_cascade_reaches_the_core_target();
     test_floor_holds_against_a_target_below_it();
     test_cascade_rewarms();
+    test_the_floor_truls_set_holds_above_the_animal_limit();
     test_envelope_bounds_what_the_loop_can_ask_for();
 
     std::printf("%d simulation checks, %d failures\n", checks, failures);

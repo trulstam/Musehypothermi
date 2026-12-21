@@ -374,6 +374,20 @@ static void test_operator_envelope_clamps_direction_instead_of_stopping() {
     CHECK(!fresh.arm(goodPlate(18.0f, 0), 0), "arming outside the envelope is still refused");
 }
 
+// Truls gave the animal's absolute core limit as 14 C on 21 December 2026. A
+// floor below it protects nothing anyone would want protected, so the board
+// refuses to store one. Turning the floor off stays possible, because bench work
+// has no animal and the rectal probe may be sitting in ice water.
+static void test_the_core_floor_cannot_be_set_below_the_animal_limit() {
+    CHECK(muse::rectalFloorAcceptable(16.0f), "16 C is accepted");
+    CHECK(muse::rectalFloorAcceptable(muse::kRectalFloorMinC), "14 C exactly is accepted");
+    CHECK(!muse::rectalFloorAcceptable(13.9f), "just below the limit is refused");
+    CHECK(!muse::rectalFloorAcceptable(5.0f), "and a bench-style floor of 5 C is refused");
+    CHECK(!muse::rectalFloorAcceptable(0.0f), "zero is refused, not read as off");
+    CHECK(muse::rectalFloorAcceptable(muse::kRectalFloorOff), "the sentinel still turns it off");
+    CHECK(!muse::rectalFloorAcceptable(46.0f), "and a floor above body temperature is refused");
+}
+
 // The outer gains carried a kd field that nothing read. A setting that can be
 // written and silently does nothing is the fault this whole restart is about,
 // so this pins that it reaches the plate setpoint.
@@ -1047,6 +1061,7 @@ int main() {
     test_reference_blocks_the_output();
     test_envelope_is_adjustable_within_absolute_limits();
     test_operator_envelope_clamps_direction_instead_of_stopping();
+    test_the_core_floor_cannot_be_set_below_the_animal_limit();
     test_outer_derivative_reaches_the_plate_setpoint();
     test_protocol_parsing();
     test_status_reports_what_the_operator_needs();

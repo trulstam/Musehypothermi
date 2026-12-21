@@ -102,6 +102,15 @@ def main() -> int:
     except SystemExit:
         pass
 
+    # A floor below the animal's absolute limit never reaches the board.
+    try:
+        monitor.run_cascade(make_link(EndlessPort()), 20.0, 10.0, 1.0, 20.0, 5.0,
+                            15.0, 40.0, 2.0, 0.006)
+        print("FAIL cascade accepted a floor below the animal limit")
+        failures += 1
+    except SystemExit:
+        pass
+
     # The floor is read back off a status line before arming. A board reporting
     # a different floor must stop the run, not be trusted because it acked.
     class WrongFloorPort(EndlessPort):
@@ -150,7 +159,7 @@ def main() -> int:
         print("FAIL a lost core measurement did not stop the cascade run")
         failures += 1
 
-    print(f"{8 - failures} of 8 checks passed")
+    print(f"{9 - failures} of 9 checks passed")
     return 1 if failures else 0
 
 

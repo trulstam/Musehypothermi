@@ -249,6 +249,12 @@ def step_test(link: Link, percent: float, seconds: float, limit: float, hz: floa
         print(describe(message))
 
 
+# Truls, 21 December 2026: the animal's absolute core limit. The firmware refuses
+# to store a floor below it; the host refuses to send one, so the refusal is not
+# something the operator has to read out of an ack line mid-run.
+ANIMAL_CORE_LIMIT_C = 14.0
+
+
 def run_cascade(link: Link, core_target_c: float, floor_c: float, seconds: float,
                 limit: float, hz: float, plate_min_c: float, plate_max_c: float,
                 outer_kp: float, outer_ki: float,
@@ -263,6 +269,13 @@ def run_cascade(link: Link, core_target_c: float, floor_c: float, seconds: float
     """
     if floor_c is None:
         raise SystemExit("Kaskade krever --floor-c. Firmwaren nekter å armere uten.")
+    if floor_c < ANIMAL_CORE_LIMIT_C:
+        raise SystemExit(
+            f"Gulvet {floor_c:.1f} °C ligger under dyrets absolutte grense "
+            f"{ANIMAL_CORE_LIMIT_C:.0f} °C. Kortet nekter å lagre det.")
+    if floor_c < ANIMAL_CORE_LIMIT_C + 1.0:
+        print(f"Advarsel: gulvet {floor_c:.1f} °C ligger mindre enn én grad over dyrets "
+              f"grense. Kjernen kryper noe under gulvet før den snur.")
     if core_target_c < floor_c:
         print(f"Merk: målet {core_target_c:.1f} °C ligger under gulvet {floor_c:.1f} °C. "
               "Gulvet vinner, så kjernen reguleres mot gulvet.")
@@ -356,7 +369,8 @@ def main() -> int:
     parser.add_argument("--cascade", type=float, metavar="KJERNE_C",
                         help="hold denne kjernetemperaturen med kaskaden")
     parser.add_argument("--floor-c", type=float,
-                        help="kjernegulv: under dette nektes kjøling. Kreves av --cascade")
+                        help="kjernegulv i °C: under dette nektes kjøling. Kreves av --cascade. "
+                             "Dyrets absolutte grense er 14 °C; anbefalt gulv er 16")
     parser.add_argument("--plate-min-c", type=float, default=15.0,
                         help="platekonvoluttens gulv under --cascade")
     parser.add_argument("--plate-max-c", type=float, default=40.0,

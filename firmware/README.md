@@ -315,6 +315,19 @@ systemet fortsetter å kjøre mens det holder. Begge integratorene rulles tilbak
 fra kjøleretningen mens gulvet holder, så et opplagret kjølebehov ikke slippes
 løs i det øyeblikket kjernen kommer over gulvet igjen.
 
+**Dyrets absolutte kjernegrense er 14 °C** (Truls, 21.12.2026). Et gulv under den beskytter
+ikke noe noen ville beskyttet, så kortet nekter å lagre det, og verten nekter å sende det.
+Regelen ligger i `rectalFloorAcceptable()` i `control.h`, ikke i skissen, fordi en regel som
+avgjør om et dyr er beskyttet ikke hører hjemme i limet.
+
+**Anbefalt gulv er 16 °C.** Mot de tolv tenkelige kjernenodene krøp den kaldeste kjernen til
+15,73 °C, altså 1,73 °C klaring til grensen. Her ligger en overraskelse verdt å kjenne til:
+dype gulv er langt mer tilgivende enn milde. En plate som holder kjernen på 14 °C i et rom på
+21 ligger selv på 12,6 °C, altså under kjernen, så platen trenger nesten ikke snu. En plate
+som skal holde kjernen på 30 må opp på 35,4, en reversering på fem grader gjennom elleve
+sekunders dødtid. Det er derfor gulvtesten på 30 °C viser to graders kryping mens gulvtesten
+på 16 °C viser et par tideler.
+
 Gulvet er av fra start og må settes bevisst. Et standardtall ville vært en
 grense ingen hadde valgt, som beskyttet noe ingen hadde sjekket. Derfor nekter
 `cascade` å armere før gulvet er satt, og `arm` svarer `no_rectal_floor_set` i
@@ -327,7 +340,7 @@ forestilling om hva kortet gjorde.
 ### Kjøre kaskaden fra PC-en
 
 ```
-python3 tools/muse_monitor.py -p COM3 --cascade 33 --floor-c 30 \
+python3 tools/muse_monitor.py -p COM3 --cascade 33 --floor-c 16 \
     --plate-min-c 15 --plate-max-c 40 --limit 40 --seconds 3600 \
     --log logs/E-KASKADE.jsonl --run-id E1 --mass-g 28
 ```

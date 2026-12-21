@@ -19,7 +19,7 @@
 
 namespace muse {
 
-constexpr const char *kFirmwareVersion = "muse-min 0.6.0";
+constexpr const char *kFirmwareVersion = "muse-min 0.6.1";
 constexpr int kProtocolVersion = 1;
 
 enum class CommandKind : uint8_t {

@@ -19,7 +19,7 @@
 
 namespace muse {
 
-constexpr const char *kFirmwareVersion = "muse-min 0.4.0";
+constexpr const char *kFirmwareVersion = "muse-min 0.5.0";
 constexpr int kProtocolVersion = 1;
 
 enum class CommandKind : uint8_t {
@@ -37,6 +37,8 @@ enum class CommandKind : uint8_t {
     Hello,
     RefMon,
     Envelope,
+    RectalFloor,  // core-temperature floor below which cooling is refused
+    OuterGains,   // gains of the cascade's outer loop
     Cal,        // set one channel's coefficients in RAM
     CalSave,    // write the set to storage, then read it back and compare
     CalLoad,    // replace the RAM set with what storage holds

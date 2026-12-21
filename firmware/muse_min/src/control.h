@@ -21,6 +21,7 @@ enum class Mode : uint8_t {
     Off = 0,    // no regulation, output zero
     Pid,        // regulate plate temperature toward the setpoint
     Manual,     // hold a fixed commanded percent, for characterisation
+    Cascade,    // regulate core temperature; the plate is the inner loop
 };
 
 // Why the output is not being driven. Exactly one reason is reported at a
@@ -36,12 +37,19 @@ enum class Block : uint8_t {
     ReferenceLost,    // ADC reference check failed: every reading is suspect
     HeartbeatLost,    // supervising PC went quiet
     ModeOff,          // operator selected Off
+    RectalInvalid,    // cascade mode only: no usable core measurement
+    RectalStale,      // cascade mode only: core measurement too old
 };
 
 // Absolute envelope, not settable from the protocol: below freezing the plate
 // ices up, and the hardware has no business above this ceiling.
 constexpr float kAbsolutePlateMinC = -10.0f;
 constexpr float kAbsolutePlateMaxC = 50.0f;
+
+// Sentinel for "no core-temperature floor set". A floor is not a number anyone
+// should inherit from a default, so it starts off and cascade mode refuses to
+// arm without one.
+constexpr float kRectalFloorOff = -100.0f;
 
 struct Limits {
     float max_percent = 20.0f;     // authority in both directions
@@ -52,6 +60,15 @@ struct Limits {
     float plate_max_c = 45.0f;
     uint32_t max_age_ms = 1000;    // older than this counts as stale
     uint32_t heartbeat_ms = 0;     // 0 = no heartbeat required
+
+    // Core-temperature floor. Below it the output may warm but never cool, in
+    // every mode, whenever the core measurement is usable. Warming rather than
+    // stopping: a stop leaves an animal cold with nothing bringing it back.
+    //
+    // This is the rule the old firmware lost. The profile carried a
+    // rectal_override_target that never reached the board, so the limit existed
+    // only in the GUI's idea of what the board was doing.
+    float rectal_min_c = kRectalFloorOff;
 };
 
 struct PidGains {
@@ -72,6 +89,9 @@ public:
     void setSetpoint(float celsius);
     void setManualPercent(float percent);
     void setGains(const PidGains &gains);
+    // Outer loop, core temperature to plate setpoint. Separate gains, because
+    // the core is a slower plant than the plate behind a measured 158 s.
+    void setOuterGains(const PidGains &gains);
     void setLimits(const Limits &limits);
     void heartbeat(uint32_t now_ms);
 
@@ -84,6 +104,11 @@ public:
     // the caller applies it verbatim and never scales or filters it further.
     float update(uint32_t now_ms, const Measurement &plate);
 
+    // Cascade form. The core measurement is required in Mode::Cascade and is
+    // used for the floor in every mode. Calling the two-argument form in
+    // cascade mode blocks, rather than regulating on a stale idea of the core.
+    float update(uint32_t now_ms, const Measurement &plate, const Measurement &rectal);
+
     // Reporting -----------------------------------------------------------
     float output() const { return output_; }
     float requested() const { return requested_; }  // before limiting
@@ -95,13 +120,22 @@ public:
     float manualPercent() const { return manual_percent_; }
     const Limits &limits() const { return limits_; }
     const PidGains &gains() const { return gains_; }
+    const PidGains &outerGains() const { return outer_gains_; }
     float integral() const { return integral_; }
+    // What the inner loop is actually aiming the plate at. Equal to setpoint()
+    // outside cascade mode; in cascade mode it is what the outer loop asked
+    // for, after the plate envelope has bounded it.
+    float plateSetpoint() const { return plate_setpoint_; }
+    // True when the core floor is set and currently holding cooling back. It is
+    // reported rather than inferred, so a floor that is not protecting anything
+    // cannot look like one that is.
+    bool floorActive() const { return floor_active_; }
 
     static const char *blockName(Block block);
     static const char *modeName(Mode mode);
 
 private:
-    Block evaluate(uint32_t now_ms, const Measurement &plate);
+    Block evaluate(uint32_t now_ms, const Measurement &plate, const Measurement &rectal);
     void zeroOutput();
 
     Limits limits_{};
@@ -117,6 +151,11 @@ private:
     float requested_ = 0.0f;
     Block block_ = Block::Stopped;
     uint16_t block_mask_ = 0;
+
+    PidGains outer_gains_{0.8f, 0.004f, 0.0f};
+    float plate_setpoint_ = 25.0f;
+    float outer_integral_ = 0.0f;
+    bool floor_active_ = false;
 
     float integral_ = 0.0f;
     float last_error_ = 0.0f;

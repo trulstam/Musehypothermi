@@ -222,9 +222,17 @@ static void handleLine(uint32_t now) {
             return;
 
         case muse::CommandKind::Arm: {
-            const bool ok = controller.arm(plate, now);
+            // Two different refusals, so the reason has to say which. An ack
+            // that blames the plate while the real problem is a missing core
+            // floor sends the operator looking at the wrong thing.
+            const bool needs_floor =
+                controller.mode() == muse::Mode::Cascade &&
+                !(controller.limits().rectal_min_c > muse::kRectalFloorOff);
+            const bool ok = !needs_floor && controller.arm(plate, now);
             emit(muse::formatAck(out, sizeof(out), "arm", ok,
-                                 ok ? "" : "plate_measurement_not_usable"));
+                                 ok ? ""
+                                    : (needs_floor ? "no_rectal_floor_set"
+                                                   : "plate_measurement_not_usable")));
             return;
         }
 
@@ -238,6 +246,7 @@ static void handleLine(uint32_t now) {
             bool ok = true;
             if (strcmp(command.text, "pid") == 0) controller.setMode(muse::Mode::Pid);
             else if (strcmp(command.text, "manual") == 0) controller.setMode(muse::Mode::Manual);
+            else if (strcmp(command.text, "cascade") == 0) controller.setMode(muse::Mode::Cascade);
             else if (strcmp(command.text, "off") == 0) controller.setMode(muse::Mode::Off);
             else ok = false;
             emit(muse::formatAck(out, sizeof(out), "mode", ok, ok ? command.text : "unknown_mode"));
@@ -299,6 +308,37 @@ static void handleLine(uint32_t now) {
                 }
             }
             emit(muse::formatAck(out, sizeof(out), "refmon", ok, ok ? "" : "out_of_range"));
+            return;
+        }
+
+        case muse::CommandKind::RectalFloor: {
+            // A value at or below the sentinel turns the floor off again. That
+            // has to be possible for bench work, where there is no animal and
+            // the rectal probe may be sitting in ice water.
+            if (!command.has_value) {
+                emit(muse::formatAck(out, sizeof(out), "rectalfloor", false, "missing_value"));
+                return;
+            }
+            const bool ok = command.value <= muse::kRectalFloorOff ||
+                            (command.value >= 0.0f && command.value <= 45.0f);
+            if (ok) {
+                muse::Limits limits = controller.limits();
+                limits.rectal_min_c = command.value <= muse::kRectalFloorOff
+                                          ? muse::kRectalFloorOff
+                                          : command.value;
+                controller.setLimits(limits);
+            }
+            emit(muse::formatAck(out, sizeof(out), "rectalfloor", ok, ok ? "" : "out_of_range"));
+            return;
+        }
+
+        case muse::CommandKind::OuterGains: {
+            muse::PidGains gains = controller.outerGains();
+            if (command.has_kp) gains.kp = command.kp;
+            if (command.has_ki) gains.ki = command.ki;
+            if (command.has_kd) gains.kd = command.kd;
+            controller.setOuterGains(gains);
+            emit(muse::formatAck(out, sizeof(out), "outer", true, ""));
             return;
         }
 
@@ -458,7 +498,7 @@ void loop() {
 
     if (now - lastControlMs >= kControlPeriodMs) {
         lastControlMs = now;
-        applyOutput(controller.update(now, plate));
+        applyOutput(controller.update(now, plate, rectal));
     }
 
     if (streamPeriodMs > 0 && now - lastStreamMs >= streamPeriodMs) {

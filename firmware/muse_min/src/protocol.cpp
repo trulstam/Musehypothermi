@@ -50,6 +50,8 @@ CommandKind kindFromName(const char *name) {
     if (strcmp(name, "hello") == 0) return CommandKind::Hello;
     if (strcmp(name, "refmon") == 0) return CommandKind::RefMon;
     if (strcmp(name, "envelope") == 0) return CommandKind::Envelope;
+    if (strcmp(name, "rectalfloor") == 0) return CommandKind::RectalFloor;
+    if (strcmp(name, "outer") == 0) return CommandKind::OuterGains;
     if (strcmp(name, "cal") == 0) return CommandKind::Cal;
     if (strcmp(name, "calsave") == 0) return CommandKind::CalSave;
     if (strcmp(name, "calload") == 0) return CommandKind::CalLoad;
@@ -189,6 +191,21 @@ size_t formatStatus(char *buf, size_t size, const Controller &controller,
                       snapshot.coolant_in_raw, 0);
     appendMeasurement(buf, size, at, "coolant_out", snapshot.coolant_out,
                       snapshot.coolant_out_raw, 0);
+
+    if (at < size) {
+        // The cascade: what the core loop asked the plate for, and whether the
+        // core floor is holding cooling back right now. The floor is reported
+        // rather than inferred from the numbers, so a floor that protects
+        // nothing cannot be mistaken for one that does.
+        at += snprintf(buf + at, size - at,
+                       ",\"plate_setpoint_c\":%.2f,\"rectal_floor_c\":%.2f,"
+                       "\"floor_active\":%s,\"outer_kp\":%.4f,\"outer_ki\":%.5f",
+                       static_cast<double>(controller.plateSetpoint()),
+                       static_cast<double>(controller.limits().rectal_min_c),
+                       controller.floorActive() ? "true" : "false",
+                       static_cast<double>(controller.outerGains().kp),
+                       static_cast<double>(controller.outerGains().ki));
+    }
 
     if (at < size) {
         at += snprintf(buf + at, size - at,

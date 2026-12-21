@@ -72,11 +72,13 @@ skrives til porten, så en logg kan leses maskinelt uten å filtrere bort fritek
 | `{"cmd":"ping"}` | livstegn fra PC-en |
 | `{"cmd":"arm"}` | tillat drift av utgangen. Avvises hvis platemålingen ikke er brukbar |
 | `{"cmd":"stop"}` | nuller utgangen umiddelbart og fjerner tillatelsen |
-| `{"cmd":"mode","value":"pid"}` | `pid`, `manual` eller `off` |
+| `{"cmd":"mode","value":"pid"}` | `pid`, `cascade`, `manual` eller `off` |
 | `{"cmd":"setpoint","value":33.5}` | platesettpunkt i °C |
 | `{"cmd":"manual","value":-10}` | fast pådrag i prosent, kun i manuell modus |
 | `{"cmd":"limit","value":20}` | øvre pådrag i begge retninger |
-| `{"cmd":"gains","kp":2,"ki":0.1,"kd":0}` | regulatorparametre |
+| `{"cmd":"gains","kp":2,"ki":0.1,"kd":0}` | indre sløyfe, plate |
+| `{"cmd":"outer","kp":0.8,"ki":0.004}` | ytre sløyfe, kjernetemperatur til platesettpunkt |
+| `{"cmd":"rectalfloor","value":15}` | kjernegulv i °C. `-100` slår det av |
 | `{"cmd":"refmon","value":8192}` | slår på referansesjekken med forventet rå kode. `0` slår den av |
 | `{"cmd":"envelope","min":0,"max":35}` | arbeidsområde for platen i °C. Absoluttgrensene −10 og 50 kan ikke overstyres |
 | `{"cmd":"cal","channel":"rectal","enabled":true,"a":…,"b":…,"c":…,"min":0,"max":45}` | kalibreringskurve for én kanal, i RAM |
@@ -106,6 +108,9 @@ Statuslinjen skiller mellom det regulatoren ba om og det som faktisk ble satt:
 | `block` | hvorfor utgangen ikke drives, eller `none` |
 | `block_mask` | alle aktive årsaker samtidig, som bitmaske |
 | `armed`, `mode`, `limit_pct`, `kp`, `ki`, `kd` | tilstand og parametre |
+| `plate_setpoint_c` | hva den indre sløyfa faktisk sikter platen mot |
+| `rectal_floor_c`, `floor_active` | kjernegulvet, og om det holder kjølingen tilbake akkurat nå |
+| `outer_kp`, `outer_ki` | den ytre sløyfas parametre |
 | `cal`, `plate_cal`, `rectal_cal` | hvilken kalibrering som gjelder, og om kanalen bruker en kurve eller modellen |
 | `fw`, `proto`, `sim`, `uptime_ms` | identitet: firmware, protokoll, simulert eller benk |
 
@@ -244,3 +249,39 @@ komme tilbake etter en reset og blinde en kanal.
    hvert sitt lag i badet, og punktet måler beholderen og ikke proben.
 4. Gjenta for hvert punkt, tilpass kurven på PC-en, og send `cal` og `calsave`.
 5. `calget` etterpå, og sjekk at `stored` er `true` for kanalen.
+
+## Kaskaderegulering av kjernetemperatur
+
+I `cascade` er det kjernetemperaturen som reguleres, og platen er den indre
+sløyfa. Den ytre sløyfa regner ut et platesettpunkt, den indre følger det.
+
+Settpunktet starter på kjernemålet og skyves derfra så langt platens
+arbeidsområde tillater. Det er den avgjørende detaljen: fordi det avledede
+settpunktet klamres inn i `plate_min_c` til `plate_max_c`, er arbeidsområdet en
+reell grense for hva dyret omgis av, ikke bare et råd til den indre sløyfa.
+Statuslinjen rapporterer både kjernemålet (`setpoint_c`) og det avledede
+platesettpunktet (`plate_setpoint_c`), så de to kan aldri forveksles i en logg.
+
+Den ytre sløyfa har egne parametre, fordi kjernen er en tregere prosess enn
+platen bak sine målte 158 sekunder. De står forsiktig lavt fra start, og skal
+settes når del D i testplanen har gitt `C_m` og `U_pm` for musemasse.
+
+### Kjernegulvet
+
+Under gulvet kan utgangen varme, men aldri kjøle. Det gjelder i alle moduser, og
+så lenge kjernemålingen er brukbar.
+
+Varming heller enn stopp er med vilje: en stopp etterlater dyret kaldt uten noe
+som henter det tilbake. Gulvet er derfor en klamring, ikke en sperre, og
+systemet fortsetter å kjøre mens det holder. Begge integratorene rulles tilbake
+fra kjøleretningen mens gulvet holder, så et opplagret kjølebehov ikke slippes
+løs i det øyeblikket kjernen kommer over gulvet igjen.
+
+Gulvet er av fra start og må settes bevisst. Et standardtall ville vært en
+grense ingen hadde valgt, som beskyttet noe ingen hadde sjekket. Derfor nekter
+`cascade` å armere før gulvet er satt, og `arm` svarer `no_rectal_floor_set` i
+stedet for å skylde på platemålingen.
+
+Dette er regelen den gamle firmwaren mistet. Profilen bar en
+`rectal_override_target` som aldri nådde kortet, så grensen fantes bare i GUI-ets
+forestilling om hva kortet gjorde.

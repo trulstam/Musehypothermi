@@ -27,6 +27,9 @@ void Controller::reset(uint32_t now_ms) {
     armed_ = false;
     stopped_ = true;
     manual_percent_ = 0.0f;
+    plate_setpoint_ = setpoint_;
+    outer_integral_ = 0.0f;
+    floor_active_ = false;
     integral_ = 0.0f;
     last_error_ = 0.0f;
     have_last_error_ = false;
@@ -47,9 +50,17 @@ bool Controller::arm(const Measurement &plate, uint32_t now_ms) {
         return false;
     }
 
+    // Cascade mode regulates an animal, so it does not start without a core
+    // floor. A floor that has to be set deliberately is the point: a default
+    // would be a number nobody chose, protecting nothing anyone checked.
+    if (mode_ == Mode::Cascade && !(limits_.rectal_min_c > kRectalFloorOff)) {
+        return false;
+    }
+
     armed_ = true;
     stopped_ = false;
     integral_ = 0.0f;
+    outer_integral_ = 0.0f;
     have_last_error_ = false;
     last_heartbeat_ms_ = now_ms;
     return true;
@@ -61,6 +72,8 @@ void Controller::stop() {
     mode_ = Mode::Off;
     manual_percent_ = 0.0f;
     integral_ = 0.0f;
+    outer_integral_ = 0.0f;
+    floor_active_ = false;
     have_last_error_ = false;
     zeroOutput();
     block_ = Block::Stopped;
@@ -71,6 +84,7 @@ void Controller::setMode(Mode mode) {
     if (mode_ == mode) return;
     mode_ = mode;
     integral_ = 0.0f;
+    outer_integral_ = 0.0f;
     have_last_error_ = false;
     if (mode == Mode::Off) {
         zeroOutput();
@@ -87,6 +101,10 @@ void Controller::setManualPercent(float percent) {
 
 void Controller::setGains(const PidGains &gains) {
     gains_ = gains;
+}
+
+void Controller::setOuterGains(const PidGains &gains) {
+    outer_gains_ = gains;
 }
 
 void Controller::setLimits(const Limits &limits) {
@@ -110,7 +128,8 @@ void Controller::zeroOutput() {
     output_ = 0.0f;
 }
 
-Block Controller::evaluate(uint32_t now_ms, const Measurement &plate) {
+Block Controller::evaluate(uint32_t now_ms, const Measurement &plate,
+                           const Measurement &rectal) {
     block_mask_ = 0;
     Block first = Block::None;
 
@@ -134,29 +153,70 @@ Block Controller::evaluate(uint32_t now_ms, const Measurement &plate) {
     }
     if (mode_ == Mode::Off) note(Block::ModeOff);
 
+    // The core measurement is only load-bearing in cascade mode. Elsewhere a
+    // missing rectal probe is normal: a characterisation run has no animal.
+    if (mode_ == Mode::Cascade) {
+        if (!rectal.valid) note(Block::RectalInvalid);
+        if (elapsedAtLeast(now_ms, rectal.stamp_ms, limits_.max_age_ms)) {
+            note(Block::RectalStale);
+        }
+    }
+
     return first;
 }
 
 float Controller::update(uint32_t now_ms, const Measurement &plate) {
+    // No core measurement offered. In cascade mode this blocks, rather than
+    // regulating an animal on a stale idea of its temperature.
+    return update(now_ms, plate, Measurement{});
+}
+
+float Controller::update(uint32_t now_ms, const Measurement &plate,
+                         const Measurement &rectal) {
     const uint32_t dt_ms = static_cast<uint32_t>(now_ms - last_update_ms_);
     last_update_ms_ = now_ms;
 
-    block_ = evaluate(now_ms, plate);
+    block_ = evaluate(now_ms, plate, rectal);
 
     if (block_ != Block::None) {
         // Any block zeroes the output directly. No filtering, no ramp: the
         // value written to the hardware is zero in the same step.
         integral_ = 0.0f;
+        outer_integral_ = 0.0f;
         have_last_error_ = false;
+        floor_active_ = false;
+        plate_setpoint_ = setpoint_;
         zeroOutput();
         return output_;
+    }
+
+    const float dt = dt_ms > 0 ? static_cast<float>(dt_ms) / 1000.0f : 0.0f;
+
+    // Outer loop: core temperature to a plate setpoint. The setpoint starts at
+    // the core target and the outer loop pushes the plate away from it as far
+    // as the plate envelope allows -- which is what makes the envelope a real
+    // bound on the animal's surroundings and not just advice to the inner loop.
+    if (mode_ == Mode::Cascade) {
+        const float outer_error = setpoint_ - rectal.value_c;
+        const float candidate = outer_integral_ + outer_gains_.ki * outer_error * dt;
+        const float proposed = setpoint_ + outer_gains_.kp * outer_error + candidate;
+        const bool at_edge =
+            proposed <= limits_.plate_min_c || proposed >= limits_.plate_max_c;
+        const bool pushing_further = (proposed > setpoint_) == (outer_error > 0.0f);
+        if (!(at_edge && pushing_further)) {
+            outer_integral_ = candidate;
+        }
+        plate_setpoint_ = clampf(setpoint_ + outer_gains_.kp * outer_error + outer_integral_,
+                                 limits_.plate_min_c, limits_.plate_max_c);
+    } else {
+        plate_setpoint_ = setpoint_;
+        outer_integral_ = 0.0f;
     }
 
     if (mode_ == Mode::Manual) {
         requested_ = manual_percent_;
     } else {
-        const float error = setpoint_ - plate.value_c;
-        const float dt = dt_ms > 0 ? static_cast<float>(dt_ms) / 1000.0f : 0.0f;
+        const float error = plate_setpoint_ - plate.value_c;
 
         float derivative = 0.0f;
         if (have_last_error_ && dt > 0.0f) {
@@ -180,6 +240,22 @@ float Controller::update(uint32_t now_ms, const Measurement &plate) {
         requested_ = proportional + integral_ + gains_.kd * derivative;
     }
 
+    // The core floor. Below it the output may warm but never cool, in every
+    // mode, whenever the core reading is usable. Warming rather than stopping:
+    // a stop leaves an animal cold with nothing bringing it back.
+    floor_active_ = false;
+    if (limits_.rectal_min_c > kRectalFloorOff && rectal.valid &&
+        rectal.value_c < limits_.rectal_min_c) {
+        floor_active_ = true;
+        if (requested_ < 0.0f) {
+            requested_ = 0.0f;
+            // Do not let either loop keep integrating toward more cooling while
+            // the floor is holding it back.
+            if (integral_ < 0.0f) integral_ = 0.0f;
+            if (outer_integral_ < 0.0f) outer_integral_ = 0.0f;
+        }
+    }
+
     // The hard limit is applied last, after every other calculation, so a
     // lowered limit takes effect in the very next step.
     output_ = clampf(requested_, -limits_.max_percent, limits_.max_percent);
@@ -197,6 +273,8 @@ const char *Controller::blockName(Block block) {
         case Block::ReferenceLost: return "reference_lost";
         case Block::HeartbeatLost: return "heartbeat_lost";
         case Block::ModeOff: return "mode_off";
+        case Block::RectalInvalid: return "rectal_invalid";
+        case Block::RectalStale: return "rectal_stale";
     }
     return "unknown";
 }
@@ -206,6 +284,7 @@ const char *Controller::modeName(Mode mode) {
         case Mode::Off: return "off";
         case Mode::Pid: return "pid";
         case Mode::Manual: return "manual";
+        case Mode::Cascade: return "cascade";
     }
     return "unknown";
 }

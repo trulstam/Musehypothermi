@@ -374,6 +374,12 @@ static void test_status_reports_what_the_operator_needs() {
     CHECK(s.find("\"cal\":\"none\"") != std::string::npos,
           "an uncalibrated board says so in every status line");
     CHECK(s.find("\"plate_cal\":false") != std::string::npos, "plate calibration state reported");
+    CHECK(s.find("\"plate_setpoint_c\":") != std::string::npos,
+          "what the inner loop is aiming at is reported");
+    CHECK(s.find("\"floor_active\":false") != std::string::npos,
+          "whether the core floor is holding is reported, not inferred");
+    CHECK(s.find("\"rectal_floor_c\":-100.00") != std::string::npos,
+          "an unset floor is visible as unset");
     CHECK(s.find("\"rectal_cal\":false") != std::string::npos, "rectal calibration state reported");
     CHECK(written < sizeof(buf) - 1, "the status line fits in the buffer");
 }
@@ -643,6 +649,32 @@ static void test_calibration_protocol() {
     CHECK(command.has_min && command.has_max, "the span arrives");
     CHECK_NEAR(command.max_c, 45.0f, 1e-6f, "the span maximum is right");
 
+    muse::Command floor_cmd;
+    CHECK(muse::parseCommand("{\"cmd\":\"rectalfloor\",\"value\":15}", floor_cmd) &&
+              floor_cmd.kind == muse::CommandKind::RectalFloor && floor_cmd.has_value,
+          "the core floor command parses");
+    CHECK_NEAR(floor_cmd.value, 15.0f, 1e-6f, "with its value");
+
+    muse::Command outer;
+    CHECK(muse::parseCommand("{\"cmd\":\"outer\",\"kp\":0.8,\"ki\":0.004}", outer) &&
+              outer.kind == muse::CommandKind::OuterGains,
+          "the outer gains command parses");
+    CHECK(outer.has_kp && outer.has_ki && !outer.has_kd,
+          "only the gains that were sent are marked present");
+    CHECK_NEAR(outer.ki, 0.004f, 1e-9f, "a small integral gain survives the parser");
+
+    muse::Command cascade;
+    CHECK(muse::parseCommand("{\"cmd\":\"mode\",\"value\":\"cascade\"}", cascade) &&
+              cascade.kind == muse::CommandKind::Mode &&
+              std::strcmp(cascade.text, "cascade") == 0,
+          "cascade mode can be selected");
+    CHECK(std::strcmp(Controller::modeName(Mode::Cascade), "cascade") == 0,
+          "and it has a name in the status line");
+    CHECK(std::strcmp(Controller::blockName(Block::RectalInvalid), "rectal_invalid") == 0,
+          "the new blocks have names too");
+    CHECK(std::strcmp(Controller::blockName(Block::RectalStale), "rectal_stale") == 0,
+          "both of them");
+
     muse::Command off;
     CHECK(muse::parseCommand("{\"cmd\":\"cal\",\"channel\":\"plate\",\"enabled\":false}", off),
           "disabling parses");
@@ -689,6 +721,210 @@ static void test_calibration_protocol() {
     CHECK(written < sizeof(buf) - 1, "the calibration line fits in the buffer");
 }
 
+
+// A core measurement that is valid and fresh at `now`.
+static Measurement core(float celsius, uint32_t now) {
+    return Measurement{celsius, true, now};
+}
+
+static void test_cascade_will_not_arm_without_a_core_floor() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.plate_min_c = 10.0f;
+    limits.plate_max_c = 40.0f;
+    c.setLimits(limits);
+    c.setMode(Mode::Cascade);
+
+    CHECK(!c.arm(core(37.0f, 0), 0),
+          "cascade mode refuses to arm while no core floor is set");
+
+    // The same board arms happily in plate mode: the floor is a requirement of
+    // regulating an animal, not of running the hardware.
+    c.setMode(Mode::Pid);
+    CHECK(c.arm(core(37.0f, 0), 0), "plate mode arms without a floor");
+
+    c.stop();
+    limits.rectal_min_c = 15.0f;
+    c.setLimits(limits);
+    c.setMode(Mode::Cascade);
+    CHECK(c.arm(core(37.0f, 0), 0), "with a floor set, cascade mode arms");
+}
+
+static void test_cascade_requires_a_live_core_measurement() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.plate_min_c = 10.0f;
+    limits.plate_max_c = 40.0f;
+    limits.rectal_min_c = 15.0f;
+    limits.max_age_ms = 1000;
+    c.setLimits(limits);
+    c.setMode(Mode::Cascade);
+    CHECK(c.arm(core(25.0f, 0), 0), "armed");
+    c.setSetpoint(33.0f);
+
+    // Regulating normally first, so the later blocks are not just the initial state.
+    c.update(100, core(25.0f, 100), core(37.0f, 100));
+    CHECK(c.block() == Block::None, "a live pair regulates");
+
+    const Measurement faulty{0.0f, false, 200};
+    c.update(200, core(25.0f, 200), faulty);
+    CHECK(c.block() == Block::RectalInvalid, "a faulty core measurement blocks");
+    CHECK(c.output() == 0.0f, "and the output is zero in the same step");
+
+    // Stale rather than faulty: the number is fine, nobody has sent a new one.
+    c.update(300, core(25.0f, 300), core(37.0f, 300));
+    CHECK(c.block() == Block::None, "recovers when the measurement comes back");
+    c.update(2000, core(25.0f, 2000), core(37.0f, 300));
+    CHECK(c.block() == Block::RectalStale, "an old core measurement blocks");
+
+    // The two-argument form offers no core reading at all, so in cascade mode
+    // it must block rather than carry on with whatever was last seen.
+    c.update(2100, core(25.0f, 2100), core(37.0f, 2100));
+    CHECK(c.block() == Block::None, "regulating again");
+    c.update(2200, core(25.0f, 2200));
+    CHECK(c.block() == Block::RectalInvalid,
+          "calling the plate-only form in cascade mode blocks");
+}
+
+static void test_cascade_drives_the_plate_setpoint_within_the_envelope() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.plate_min_c = 10.0f;
+    limits.plate_max_c = 40.0f;
+    limits.rectal_min_c = 15.0f;
+    limits.max_percent = 20.0f;
+    c.setLimits(limits);
+    c.setOuterGains(muse::PidGains{2.0f, 0.0f, 0.0f});
+    c.setMode(Mode::Cascade);
+    CHECK(c.arm(core(30.0f, 0), 0), "armed");
+    c.setSetpoint(33.0f);  // the core target
+
+    // Core above target: the plate must be sent below the target to cool it.
+    c.update(100, core(33.0f, 100), core(37.0f, 100));
+    CHECK(c.plateSetpoint() < 33.0f,
+          "a core above target drives the plate setpoint below the target");
+
+    // Core below target: the plate must be sent above the target.
+    c.update(200, core(33.0f, 200), core(30.0f, 200));
+    CHECK(c.plateSetpoint() > 33.0f,
+          "a core below target drives the plate setpoint above the target");
+
+    // The envelope bounds the derived setpoint. With a core far above target
+    // and a gain of 2, the raw demand would be 33 - 2*20 = -7 degrees.
+    c.update(300, core(33.0f, 300), core(53.0f, 300));
+    CHECK(c.plateSetpoint() >= limits.plate_min_c,
+          "the derived setpoint never leaves the plate envelope");
+    CHECK_NEAR(c.plateSetpoint(), limits.plate_min_c, 1e-3f,
+               "and it sits exactly on the floor of the envelope");
+
+    // Outside cascade mode the plate setpoint is simply the setpoint.
+    c.setMode(Mode::Pid);
+    c.setSetpoint(28.0f);
+    c.update(400, core(30.0f, 400), core(37.0f, 400));
+    CHECK_NEAR(c.plateSetpoint(), 28.0f, 1e-6f,
+               "in plate mode the plate setpoint is the setpoint");
+}
+
+// The rule the old firmware lost: the profile carried a rectal_override_target
+// that never reached the board, so the limit lived only in the GUI's idea of
+// what the board was doing.
+static void test_core_floor_stops_cooling_but_allows_warming() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.plate_min_c = 0.0f;
+    limits.plate_max_c = 40.0f;
+    limits.rectal_min_c = 15.0f;
+    limits.max_percent = 20.0f;
+    c.setLimits(limits);
+    c.setMode(Mode::Manual);
+    CHECK(c.arm(core(20.0f, 0), 0), "armed in manual mode");
+
+    // Above the floor, cooling is allowed.
+    c.setManualPercent(-10.0f);
+    c.update(100, core(20.0f, 100), core(20.0f, 100));
+    CHECK_NEAR(c.output(), -10.0f, 1e-6f, "above the floor the output cools");
+    CHECK(!c.floorActive(), "and the floor is reported as not holding");
+
+    // Below the floor, the same command is refused.
+    c.update(200, core(20.0f, 200), core(14.0f, 200));
+    CHECK(c.output() == 0.0f, "below the floor cooling is refused");
+    CHECK(c.floorActive(), "and the floor is reported as holding");
+    CHECK(c.block() == Block::None,
+          "the floor is a clamp, not a block: the system is still running");
+
+    // Warming below the floor is exactly what should still be possible.
+    c.setManualPercent(10.0f);
+    c.update(300, core(20.0f, 300), core(14.0f, 300));
+    CHECK_NEAR(c.output(), 10.0f, 1e-6f, "warming is still allowed below the floor");
+    CHECK(c.floorActive(), "the floor is still reported while the core is low");
+
+    // With no floor set, nothing is clamped. A board that was never told a
+    // floor must not pretend to have one.
+    Controller unset;
+    unset.reset(0);
+    Limits no_floor = limits;
+    no_floor.rectal_min_c = muse::kRectalFloorOff;
+    unset.setLimits(no_floor);
+    unset.setMode(Mode::Manual);
+    CHECK(unset.arm(core(20.0f, 0), 0), "armed");
+    unset.setManualPercent(-10.0f);
+    unset.update(100, core(20.0f, 100), core(-40.0f, 100));
+    CHECK_NEAR(unset.output(), -10.0f, 1e-6f, "without a floor nothing is clamped");
+    CHECK(!unset.floorActive(), "and nothing is reported as holding");
+
+    // An unusable core reading cannot hold the floor, and must not silently
+    // look as though it is protecting anything.
+    Controller faulty;
+    faulty.reset(0);
+    faulty.setLimits(limits);
+    faulty.setMode(Mode::Manual);
+    CHECK(faulty.arm(core(20.0f, 0), 0), "armed");
+    faulty.setManualPercent(-10.0f);
+    faulty.update(100, core(20.0f, 100), Measurement{14.0f, false, 100});
+    CHECK(!faulty.floorActive(),
+          "a faulty core reading does not report the floor as protecting");
+    CHECK_NEAR(faulty.output(), -10.0f, 1e-6f,
+               "and it cannot clamp on a number it does not trust");
+}
+
+static void test_core_floor_unwinds_the_integrators() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.plate_min_c = 0.0f;
+    limits.plate_max_c = 40.0f;
+    limits.rectal_min_c = 15.0f;
+    limits.max_percent = 20.0f;
+    c.setLimits(limits);
+    // Gentle gains and a small error on purpose: with a large error the
+    // proportional term alone saturates, conditional integration holds the
+    // integrator at zero, and the test would pass without proving anything.
+    c.setGains(muse::PidGains{0.2f, 2.0f, 0.0f});
+    c.setMode(Mode::Pid);
+    CHECK(c.arm(core(30.0f, 0), 0), "armed");
+    c.setSetpoint(28.0f);  // two degrees of cooling demand
+
+    uint32_t now = 0;
+    for (int i = 0; i < 20; ++i) {
+        now += 100;
+        c.update(now, core(30.0f, now), core(20.0f, now));
+    }
+    CHECK(c.output() < 0.0f, "the loop is cooling hard");
+    CHECK(c.integral() < 0.0f, "and the integrator has wound negative");
+
+    // The core drops below the floor. Cooling stops, and the integrator must
+    // not stay wound negative: the moment the core recovers, a wound-up
+    // integrator would dump the stored demand straight back into cooling.
+    now += 100;
+    c.update(now, core(30.0f, now), core(14.0f, now));
+    CHECK(c.output() == 0.0f, "cooling stops at the floor");
+    CHECK(c.integral() >= 0.0f, "and the integrator is not left wound toward cooling");
+}
+
 int main() {
     test_boot_is_stopped();
     test_arm_requires_usable_measurement();
@@ -711,6 +947,11 @@ int main() {
     test_calibration_round_trips_through_storage();
     test_save_is_acknowledged_only_after_readback();
     test_calibration_protocol();
+    test_cascade_will_not_arm_without_a_core_floor();
+    test_cascade_requires_a_live_core_measurement();
+    test_cascade_drives_the_plate_setpoint_within_the_envelope();
+    test_core_floor_stops_cooling_but_allows_warming();
+    test_core_floor_unwinds_the_integrators();
 
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

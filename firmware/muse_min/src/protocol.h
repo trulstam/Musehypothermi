@@ -13,12 +13,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "calibration.h"
 #include "control.h"
 #include "reference.h"
 
 namespace muse {
 
-constexpr const char *kFirmwareVersion = "muse-min 0.3.0";
+constexpr const char *kFirmwareVersion = "muse-min 0.4.0";
 constexpr int kProtocolVersion = 1;
 
 enum class CommandKind : uint8_t {
@@ -36,6 +37,10 @@ enum class CommandKind : uint8_t {
     Hello,
     RefMon,
     Envelope,
+    Cal,        // set one channel's coefficients in RAM
+    CalSave,    // write the set to storage, then read it back and compare
+    CalLoad,    // replace the RAM set with what storage holds
+    CalGet,     // report what is in RAM, channel by channel
 };
 
 struct Command {
@@ -47,6 +52,13 @@ struct Command {
     bool has_kp = false, has_ki = false, has_kd = false;
     float min_c = 0.0f, max_c = 0.0f;
     bool has_min = false, has_max = false;
+
+    // Calibration payload. The coefficients are Steinhart-Hart; min and max
+    // above carry the calibrated span, so they are not repeated here.
+    char channel[16] = {0};
+    float a = 0.0f, b = 0.0f, c = 0.0f;
+    bool has_a = false, has_b = false, has_c = false;
+    bool enabled = false, has_enabled = false;
 };
 
 // False when the line is not a JSON object or carries no known "cmd".
@@ -68,6 +80,13 @@ struct Snapshot {
     int coolant_in_raw = -1;
     int coolant_out_raw = -1;
 
+    // Which readings rest on a fitted curve and which on the physical beta
+    // model. Every logged status line then says for itself whether its
+    // temperatures are calibrated, instead of relying on a label typed by hand.
+    const char *calibration_label = "none";
+    bool plate_calibrated = false;
+    bool rectal_calibrated = false;
+
     ReferenceState reference = ReferenceState::Unknown;
     int reference_raw = -1;
     uint16_t reference_expected_raw = 0;
@@ -84,5 +103,11 @@ size_t formatEvent(char *buf, size_t size, const char *event, const char *detail
 
 size_t formatAck(char *buf, size_t size, const char *command, bool accepted,
                  const char *reason);
+
+// One line per channel, so a log records which coefficients a run rested on.
+// `stored` says whether the same values are also in the board's storage; RAM
+// and storage differing is a normal state right up until a save succeeds.
+size_t formatCalibration(char *buf, size_t size, Channel channel,
+                         const ChannelCal &cal, const char *label, bool stored);
 
 }  // namespace muse

@@ -79,6 +79,10 @@ skrives til porten, så en logg kan leses maskinelt uten å filtrere bort fritek
 | `{"cmd":"gains","kp":2,"ki":0.1,"kd":0}` | regulatorparametre |
 | `{"cmd":"refmon","value":8192}` | slår på referansesjekken med forventet rå kode. `0` slår den av |
 | `{"cmd":"envelope","min":0,"max":35}` | arbeidsområde for platen i °C. Absoluttgrensene −10 og 50 kan ikke overstyres |
+| `{"cmd":"cal","channel":"rectal","enabled":true,"a":…,"b":…,"c":…,"min":0,"max":45}` | kalibreringskurve for én kanal, i RAM |
+| `{"cmd":"calsave","label":"A-ICE"}` | skriver settet til kortet, leser tilbake og sammenligner |
+| `{"cmd":"calload"}` | henter settet fra kortet igjen |
+| `{"cmd":"calget"}` | rapporterer én `cal`-linje per kanal |
 
 Hver kommando besvares med `{"type":"ack","cmd":…,"accepted":true|false,"reason":…}`.
 En avvist kommando sier hvorfor. Et svar hører til kommandoen det nevner, så et
@@ -102,6 +106,7 @@ Statuslinjen skiller mellom det regulatoren ba om og det som faktisk ble satt:
 | `block` | hvorfor utgangen ikke drives, eller `none` |
 | `block_mask` | alle aktive årsaker samtidig, som bitmaske |
 | `armed`, `mode`, `limit_pct`, `kp`, `ki`, `kd` | tilstand og parametre |
+| `cal`, `plate_cal`, `rectal_cal` | hvilken kalibrering som gjelder, og om kanalen bruker en kurve eller modellen |
 | `fw`, `proto`, `sim`, `uptime_ms` | identitet: firmware, protokoll, simulert eller benk |
 
 Positivt pådrag varmer, negativt kjøler. Fortegnskonvensjonen har snudd to
@@ -198,3 +203,44 @@ kalibreringen. Avlesningene de første femten sekundene merkes derfor med
 
 Porten åpnes med DTR og RTS lave. Forbindelsen er tretråds, så styrelinjene
 bærer ingenting, men noen instrumenter nullstiller seg når de settes høye.
+
+## Sensorkalibrering
+
+Kanalene `plate`, `rectal`, `coolant_in` og `coolant_out` kan hver ha sin egen
+kurve. Formen er Steinhart-Hart over motstanden, `1/T = a + b·ln(R) + c·ln(R)³`,
+med T i kelvin. Uten kurve brukes den fysiske betamodellen, så et kort som aldri
+er kalibrert leser fortsatt temperaturer. Statuslinjen sier hvilken av de to som
+gjelder, for hver kanal.
+
+Selve tilpasningen gjøres på PC-en, der det er plass til minste kvadraters
+metode og et plott å se på. Kortet lagrer koeffisienter og bruker dem.
+
+Tre ting er bygget inn med vilje.
+
+En kurve bærer med seg temperaturområdet den er målt over, og en avlesning
+utenfor det området rapporteres som ugyldig i stedet for å ekstrapoleres.
+`applyCalibration()` i den gamle firmwaren regnet glatt videre utenfor området,
+og ingenting nedstrøms kunne se forskjell. Området må derfor dekke hele
+arbeidsområdet til platen med litt margin.
+
+Ingenting kvitteres på en skriving alene. `calsave` skriver, leser tilbake,
+sammenligner byte for byte, og tolker så bytene som faktisk står på kortet.
+Først da svarer den `accepted: true`. Sammenligningen er ikke overflødig ved
+siden av CRC-en: et kort som har en eldre, gyldig kalibrering og ikke tar imot
+nye skrivinger ville ellers svart at lagringen gikk bra, mens kortet i
+virkeligheten brukte de gamle koeffisientene under den nye merkelappen.
+
+Og en kurve kan bare slås på med alle fem tallene i samme kommando, så en
+halvveis angitt kalibrering aldri går i drift. Et lagret sett som ikke består
+fornuftssjekken forkastes helt ved innlesing, så en mislykket lagring ikke kan
+komme tilbake etter en reset og blinde en kanal.
+
+### Benkprosedyre for ett punkt
+
+1. Begge prober i samme bad, i samme dybde, og rør om.
+2. Logg med referansen i samme fil:
+   `--ref-port <FLUKE> --ref-channels 1 --log logs/A-<punkt>.jsonl --run-id A-<punkt>`
+3. Vent til differansen mellom probene står stille. Driver den, står probene i
+   hvert sitt lag i badet, og punktet måler beholderen og ikke proben.
+4. Gjenta for hvert punkt, tilpass kurven på PC-en, og send `cal` og `calsave`.
+5. `calget` etterpå, og sjekk at `stored` er `true` for kanalen.

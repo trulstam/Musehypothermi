@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 
+#include "calibration.h"
 #include "control.h"
 
 namespace muse {
@@ -23,8 +24,19 @@ struct ThermistorConfig {
     uint16_t raw_max = 16330;         // above this it reads an open circuit
 };
 
+// Raw code to resistance. Returns a negative value when the code is outside
+// the trustworthy window, so the caller cannot mistake a fault for an ohm.
+float rawToResistance(const ThermistorConfig &config, int raw);
+
 // Returns a Measurement with valid=false when the raw code is outside the
 // trustworthy window. value_c is then left at 0 and must not be used.
 Measurement readThermistor(const ThermistorConfig &config, int raw, uint32_t now_ms);
+
+// With a calibration enabled the fitted curve replaces the beta model, and a
+// result outside the calibrated span is reported invalid rather than
+// extrapolated. A disabled or unsound calibration falls back to the beta model,
+// so a board that has never been calibrated still reads temperatures.
+Measurement readThermistor(const ThermistorConfig &config, const ChannelCal &cal,
+                           int raw, uint32_t now_ms);
 
 }  // namespace muse

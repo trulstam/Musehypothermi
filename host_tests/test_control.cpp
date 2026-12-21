@@ -10,6 +10,7 @@
 #include <cstring>
 #include <string>
 
+#include "../firmware/muse_min/src/calibration.h"
 #include "../firmware/muse_min/src/control.h"
 #include "../firmware/muse_min/src/protocol.h"
 #include "../firmware/muse_min/src/reference.h"
@@ -367,7 +368,325 @@ static void test_status_reports_what_the_operator_needs() {
     CHECK(s.find("\"reference\":\"ok\"") != std::string::npos, "reference state reported");
     CHECK(s.find("\"reference_raw\":8192") != std::string::npos, "reference code reported");
     CHECK(s.find("\"plate_min_c\":5.00") != std::string::npos, "envelope floor reported");
+    // Provenance: a logged line says for itself whether its temperatures rest
+    // on a fitted curve or on the physical model, rather than on a hand-typed
+    // label in the run metadata.
+    CHECK(s.find("\"cal\":\"none\"") != std::string::npos,
+          "an uncalibrated board says so in every status line");
+    CHECK(s.find("\"plate_cal\":false") != std::string::npos, "plate calibration state reported");
+    CHECK(s.find("\"rectal_cal\":false") != std::string::npos, "rectal calibration state reported");
     CHECK(written < sizeof(buf) - 1, "the status line fits in the buffer");
+}
+
+
+// Steinhart-Hart coefficients for a 10 k thermistor with beta 3988, so the
+// fitted curve and the physical model should agree closely in the middle of
+// the span. The numbers come from solving the three-point fit at 0, 25 and
+// 50 degrees for that part.
+static muse::ChannelCal sampleCal() {
+    muse::ChannelCal cal;
+    cal.enabled = true;
+    cal.a = 1.1279e-3f;
+    cal.b = 2.3429e-4f;
+    cal.c = 8.7298e-8f;
+    cal.t_min_c = 0.0f;
+    cal.t_max_c = 45.0f;
+    return cal;
+}
+
+static void test_calibration_rejects_nonsense() {
+    muse::ChannelCal cal = sampleCal();
+    CHECK(muse::calIsSane(cal), "a sound calibration passes");
+
+    muse::ChannelCal inverted = cal;
+    inverted.t_min_c = 45.0f;
+    inverted.t_max_c = 0.0f;
+    CHECK(!muse::calIsSane(inverted), "an inverted span is rejected");
+
+    muse::ChannelCal empty_span = cal;
+    empty_span.t_min_c = 20.0f;
+    empty_span.t_max_c = 20.0f;
+    CHECK(!muse::calIsSane(empty_span), "an empty span is rejected");
+
+    muse::ChannelCal flat = cal;
+    flat.b = 0.0f;
+    flat.c = 0.0f;
+    CHECK(!muse::calIsSane(flat), "a curve with no resistance term is rejected");
+
+    muse::ChannelCal nan_coeff = cal;
+    nan_coeff.b = std::nanf("");
+    CHECK(!muse::calIsSane(nan_coeff), "a NaN coefficient is rejected");
+
+    muse::ChannelCal off;
+    CHECK(muse::calIsSane(off), "a disabled entry makes no claim to check");
+}
+
+// The fault in 16d998dc: applyCalibration() extrapolated outside the fitted
+// span and the result travelled on as an ordinary temperature.
+static void test_calibration_never_extrapolates() {
+    const muse::ChannelCal cal = sampleCal();
+    bool ok = false;
+
+    // 10 k is 25 C, in the middle of the span.
+    const float middle = muse::calApply(cal, 10000.0f, ok);
+    CHECK(ok, "a resistance inside the span converts");
+    CHECK_NEAR(middle, 25.0f, 0.2f, "the fit agrees with the beta model at nominal");
+
+    // About 32.6 k is 0 C, and about 3.6 k is 50 C: one at the edge, one past it.
+    muse::calApply(cal, 3600.0f, ok);
+    CHECK(!ok, "a reading above the calibrated span is refused, not extrapolated");
+
+    muse::calApply(cal, 200000.0f, ok);
+    CHECK(!ok, "a reading far below the span is refused too");
+
+    muse::calApply(cal, 0.0f, ok);
+    CHECK(!ok, "zero ohms is a fault, not a temperature");
+
+    muse::calApply(cal, -5.0f, ok);
+    CHECK(!ok, "negative ohms is a fault");
+}
+
+static void test_calibrated_channel_reads_through_the_fit() {
+    muse::ThermistorConfig config;
+    const muse::ChannelCal cal = sampleCal();
+
+    // Half scale is one series resistance, so 10 k, so about 25 C.
+    const int raw_25 = 8191;
+    const muse::Measurement fitted = muse::readThermistor(config, cal, raw_25, 1000);
+    CHECK(fitted.valid, "a calibrated channel reads at nominal");
+    const muse::Measurement beta = muse::readThermistor(config, raw_25, 1000);
+    CHECK(beta.valid, "the beta model reads the same code");
+    CHECK_NEAR(fitted.value_c, beta.value_c, 0.3f, "fit and beta model agree at nominal");
+
+    // A board that was never calibrated must still read temperatures.
+    muse::ChannelCal disabled;
+    const muse::Measurement fallback = muse::readThermistor(config, disabled, raw_25, 1000);
+    CHECK(fallback.valid, "a disabled calibration falls back to the beta model");
+    CHECK_NEAR(fallback.value_c, beta.value_c, 1e-4f, "the fallback is the beta model exactly");
+
+    // An unsound stored calibration must not take a channel offline silently
+    // by converting every reading into a fault; it falls back as well.
+    muse::ChannelCal broken = cal;
+    broken.t_max_c = broken.t_min_c;
+    const muse::Measurement unsound = muse::readThermistor(config, broken, raw_25, 1000);
+    CHECK(unsound.valid, "an unsound calibration falls back rather than blinding the channel");
+
+    // A hot plate outside the calibrated span is a fault, not a guess.
+    const int raw_hot = 3000;  // a low code is a low resistance, so hot
+    const muse::Measurement hot = muse::readThermistor(config, cal, raw_hot, 1000);
+    const muse::Measurement hot_beta = muse::readThermistor(config, raw_hot, 1000);
+    CHECK(hot_beta.valid && hot_beta.value_c > cal.t_max_c,
+          "the chosen code really is above the span");
+    CHECK(!hot.valid, "past the calibrated span the channel reports a fault");
+
+    // A fault must still be a flag, never a value.
+    CHECK(hot.value_c == 0.0f, "an invalid calibrated reading carries no temperature");
+}
+
+static void test_calibration_round_trips_through_storage() {
+    muse::CalibrationSet set;
+    set.channels[static_cast<size_t>(muse::Channel::Rectal)] = sampleCal();
+    std::strncpy(set.label, "A-ICE-2026-12", sizeof(set.label) - 1);
+
+    uint8_t blob[muse::kCalBlobSize];
+    CHECK(muse::serializeCalibration(set, blob, sizeof(blob)), "the set serialises");
+    CHECK(!muse::serializeCalibration(set, blob, muse::kCalBlobSize - 1),
+          "a short buffer is refused rather than overrun");
+
+    muse::CalibrationSet back;
+    CHECK(muse::deserializeCalibration(blob, sizeof(blob), back), "the bytes parse again");
+    const muse::ChannelCal &r = back.channels[static_cast<size_t>(muse::Channel::Rectal)];
+    CHECK(r.enabled, "the enabled flag survives");
+    CHECK(r.a == sampleCal().a && r.b == sampleCal().b && r.c == sampleCal().c,
+          "the coefficients survive bit for bit");
+    CHECK(r.t_min_c == 0.0f && r.t_max_c == 45.0f, "the span survives");
+    CHECK(std::strcmp(back.label, "A-ICE-2026-12") == 0, "the label survives");
+    CHECK(!back.channels[static_cast<size_t>(muse::Channel::Plate)].enabled,
+          "an untouched channel stays disabled");
+
+    // A blank or half-written record must not half-apply.
+    uint8_t blank[muse::kCalBlobSize];
+    std::memset(blank, 0, sizeof(blank));
+    muse::CalibrationSet untouched;
+    untouched.channels[0] = sampleCal();
+    CHECK(!muse::deserializeCalibration(blank, sizeof(blank), untouched),
+          "an empty record is refused");
+    CHECK(untouched.channels[0].enabled,
+          "a refused record leaves the caller's set alone");
+
+    uint8_t corrupt[muse::kCalBlobSize];
+    std::memcpy(corrupt, blob, sizeof(corrupt));
+    corrupt[20] ^= 0xFF;  // flip a coefficient bit, leave the CRC alone
+    CHECK(!muse::deserializeCalibration(corrupt, sizeof(corrupt), back),
+          "a flipped bit is caught by the CRC");
+
+    uint8_t wrong_version[muse::kCalBlobSize];
+    std::memcpy(wrong_version, blob, sizeof(wrong_version));
+    wrong_version[4] = 99;
+    CHECK(!muse::deserializeCalibration(wrong_version, sizeof(wrong_version), back),
+          "a record from another firmware version is refused");
+
+    uint8_t wrong_magic[muse::kCalBlobSize];
+    std::memcpy(wrong_magic, blob, sizeof(wrong_magic));
+    wrong_magic[0] ^= 0xFF;
+    CHECK(!muse::deserializeCalibration(wrong_magic, sizeof(wrong_magic), back),
+          "a record with the wrong magic is refused");
+
+    // A record whose coefficients are unusable is refused whole, so a bad save
+    // cannot come back after a reset and blind a channel.
+    muse::CalibrationSet bad;
+    bad.channels[1] = sampleCal();
+    bad.channels[1].t_max_c = bad.channels[1].t_min_c;
+    uint8_t bad_blob[muse::kCalBlobSize];
+    muse::serializeCalibration(bad, bad_blob, sizeof(bad_blob));
+    CHECK(!muse::deserializeCalibration(bad_blob, sizeof(bad_blob), back),
+          "a stored record that fails the sanity check is rejected");
+}
+
+// A byte store that can be told to drop a write, so the readback can be shown
+// to catch a save that did not stick.
+class FakeStore {
+ public:
+    uint8_t read(size_t index) { return index < sizeof(bytes_) ? bytes_[index] : 0; }
+    void write(size_t index, uint8_t value) {
+        if (jammed_ || index == stuck_index_) return;  // never takes a write
+        if (index < sizeof(bytes_)) bytes_[index] = value;
+    }
+    void jamByte(size_t index) { stuck_index_ = index; }
+    void jamEverything() { jammed_ = true; }
+    void corruptByte(size_t index) { bytes_[index] ^= 0xFF; }
+
+ private:
+    uint8_t bytes_[muse::kCalBlobSize] = {0};
+    size_t stuck_index_ = static_cast<size_t>(-1);
+    bool jammed_ = false;
+};
+
+// The fault in 16d998dc: a pending calibration was acknowledged when an
+// unrelated heartbeat arrived, so a calibration that never reached the board
+// looked stored. Here only a verified readback may be acknowledged.
+static void test_save_is_acknowledged_only_after_readback() {
+    muse::CalibrationSet set;
+    set.channels[static_cast<size_t>(muse::Channel::Rectal)] = sampleCal();
+    std::strncpy(set.label, "A-ICE", sizeof(set.label) - 1);
+
+    FakeStore good;
+    CHECK(muse::saveCalibration(good, set), "a save that sticks is acknowledged");
+
+    muse::CalibrationSet back;
+    CHECK(muse::loadCalibration(good, back), "and loads again afterwards");
+    CHECK(back.channels[static_cast<size_t>(muse::Channel::Rectal)].enabled,
+          "with the channel still enabled");
+    CHECK(std::strcmp(back.label, "A-ICE") == 0, "and the label intact");
+
+    // A single byte that refuses to take the write must sink the whole save.
+    // The byte has to be one the record actually changes: the store starts out
+    // all zeroes, so jamming a byte that was going to be written as zero proves
+    // nothing. Byte 52 sits in the rectal channel's first coefficient.
+    FakeStore jammed;
+    jammed.jamByte(52);
+    CHECK(!muse::saveCalibration(jammed, set),
+          "a byte that does not stick is caught by the readback");
+
+    // Even a jammed byte in the CRC itself, where the data would look right.
+    FakeStore jammed_crc;
+    jammed_crc.jamByte(muse::kCalBlobSize - 1);
+    CHECK(!muse::saveCalibration(jammed_crc, set), "a jammed CRC byte is caught too");
+
+    // An empty store holds no record, and loading must not touch the caller's
+    // set: a board that was never calibrated keeps whatever is in RAM.
+    FakeStore empty;
+    muse::CalibrationSet in_ram;
+    in_ram.channels[0] = sampleCal();
+    CHECK(!muse::loadCalibration(empty, in_ram), "an empty store reports no record");
+    CHECK(in_ram.channels[0].enabled, "a failed load leaves RAM alone");
+
+    // The nastiest case, and the reason the readback is compared byte for byte
+    // rather than only re-parsed: a store that has an older calibration on it
+    // and accepts no new writes. The bytes read back are a perfectly valid
+    // record, with a correct CRC, so parsing alone says the save worked. It did
+    // not, and the board would then be using someone else's coefficients under
+    // the new label.
+    FakeStore stale;
+    muse::CalibrationSet older;
+    older.channels[static_cast<size_t>(muse::Channel::Plate)] = sampleCal();
+    std::strncpy(older.label, "OLD", sizeof(older.label) - 1);
+    CHECK(muse::saveCalibration(stale, older), "the older record is stored first");
+    stale.jamEverything();
+    CHECK(!muse::saveCalibration(stale, set),
+          "a store that keeps an older valid record reports the save as failed");
+    muse::CalibrationSet what_is_there;
+    CHECK(muse::loadCalibration(stale, what_is_there) &&
+              std::strcmp(what_is_there.label, "OLD") == 0,
+          "and what is on the board is still the older record");
+
+    // A record that rots after it was written must not come back as valid.
+    FakeStore rotted;
+    CHECK(muse::saveCalibration(rotted, set), "saved first");
+    rotted.corruptByte(52);
+    muse::CalibrationSet after;
+    CHECK(!muse::loadCalibration(rotted, after), "a corrupted record is refused on load");
+}
+
+static void test_calibration_protocol() {
+    muse::Command command;
+    CHECK(muse::parseCommand(
+              "{\"cmd\":\"cal\",\"channel\":\"rectal\",\"enabled\":true,"
+              "\"a\":1.1279e-3,\"b\":2.3429e-4,\"c\":8.7298e-8,\"min\":0,\"max\":45}",
+              command),
+          "a calibration command parses");
+    CHECK(command.kind == muse::CommandKind::Cal, "it is a cal command");
+    CHECK(std::strcmp(command.channel, "rectal") == 0, "the channel name is carried");
+    CHECK(command.has_enabled && command.enabled, "enabled true is carried");
+    CHECK(command.has_a && command.has_b && command.has_c, "all three coefficients arrive");
+    CHECK_NEAR(command.c, 8.7298e-8f, 1e-12f, "the exponent survives the parser");
+    CHECK(command.has_min && command.has_max, "the span arrives");
+    CHECK_NEAR(command.max_c, 45.0f, 1e-6f, "the span maximum is right");
+
+    muse::Command off;
+    CHECK(muse::parseCommand("{\"cmd\":\"cal\",\"channel\":\"plate\",\"enabled\":false}", off),
+          "disabling parses");
+    CHECK(off.has_enabled && !off.enabled, "enabled false is carried, not skipped");
+
+    muse::Command save;
+    CHECK(muse::parseCommand("{\"cmd\":\"calsave\",\"label\":\"A-ICE\"}", save),
+          "calsave parses");
+    CHECK(save.kind == muse::CommandKind::CalSave, "it is a calsave");
+    CHECK(std::strcmp(save.text, "A-ICE") == 0, "the label is carried");
+
+    muse::Command load;
+    CHECK(muse::parseCommand("{\"cmd\":\"calload\"}", load) &&
+              load.kind == muse::CommandKind::CalLoad, "calload parses");
+    muse::Command get;
+    CHECK(muse::parseCommand("{\"cmd\":\"calget\"}", get) &&
+              get.kind == muse::CommandKind::CalGet, "calget parses");
+
+    CHECK(muse::channelFromName("coolant_in") == muse::Channel::CoolantIn,
+          "channel names map");
+    CHECK(muse::channelFromName("nonsense") == muse::Channel::Count,
+          "an unknown channel is not silently channel zero");
+    CHECK(muse::channelFromName(nullptr) == muse::Channel::Count, "a missing name is rejected");
+
+    char buf[256];
+    const size_t written = muse::formatCalibration(buf, sizeof(buf), muse::Channel::Rectal,
+                                                   sampleCal(), "A-ICE", false);
+    const std::string line(buf, written);
+    CHECK(line.find("\"channel\":\"rectal\"") != std::string::npos, "the channel is reported");
+    CHECK(line.find("\"enabled\":true") != std::string::npos, "the flag is reported");
+    CHECK(line.find("\"stored\":false") != std::string::npos,
+          "RAM differing from storage is reported, not hidden");
+    // %f would print 8.7e-8 as 0.000000, so the exponent has to be there, and
+    // nine significant digits let a float round-trip back exactly.
+    CHECK(line.find("e-08") != std::string::npos, "the small coefficient keeps its exponent");
+    CHECK(line.find("\"c\":8.729") != std::string::npos,
+          "the coefficient is printed, not rounded away to zero");
+    float echoed = 0.0f;
+    const size_t at = line.find("\"c\":");
+    CHECK(at != std::string::npos &&
+              std::sscanf(line.c_str() + at + 4, "%f", &echoed) == 1 &&
+              echoed == sampleCal().c,
+          "the printed coefficient parses back to the same float");
+    CHECK(written < sizeof(buf) - 1, "the calibration line fits in the buffer");
 }
 
 int main() {
@@ -386,6 +705,12 @@ int main() {
     test_envelope_is_adjustable_within_absolute_limits();
     test_protocol_parsing();
     test_status_reports_what_the_operator_needs();
+    test_calibration_rejects_nonsense();
+    test_calibration_never_extrapolates();
+    test_calibrated_channel_reads_through_the_fit();
+    test_calibration_round_trips_through_storage();
+    test_save_is_acknowledged_only_after_readback();
+    test_calibration_protocol();
 
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

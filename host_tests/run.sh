@@ -6,6 +6,7 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 g++ -std=c++17 -Wall -Wextra -O1 \
   "$here/test_control.cpp" \
+  "$here/../firmware/muse_min/src/calibration.cpp" \
   "$here/../firmware/muse_min/src/control.cpp" \
   "$here/../firmware/muse_min/src/protocol.cpp" \
   "$here/../firmware/muse_min/src/reference.cpp" \

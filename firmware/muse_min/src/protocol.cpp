@@ -50,6 +50,10 @@ CommandKind kindFromName(const char *name) {
     if (strcmp(name, "hello") == 0) return CommandKind::Hello;
     if (strcmp(name, "refmon") == 0) return CommandKind::RefMon;
     if (strcmp(name, "envelope") == 0) return CommandKind::Envelope;
+    if (strcmp(name, "cal") == 0) return CommandKind::Cal;
+    if (strcmp(name, "calsave") == 0) return CommandKind::CalSave;
+    if (strcmp(name, "calload") == 0) return CommandKind::CalLoad;
+    if (strcmp(name, "calget") == 0) return CommandKind::CalGet;
     return CommandKind::Unknown;
 }
 
@@ -100,13 +104,27 @@ bool parseCommand(const char *line, Command &out) {
                 found_cmd = true;
             } else if (strcmp(key, "value") == 0) {
                 strncpy(out.text, text, sizeof(out.text) - 1);
+            } else if (strcmp(key, "channel") == 0) {
+                strncpy(out.channel, text, sizeof(out.channel) - 1);
+            } else if (strcmp(key, "label") == 0) {
+                strncpy(out.text, text, sizeof(out.text) - 1);
             }
         } else {
             bool ok = false;
             float value = 0.0f;
             p = readNumber(p, value, ok);
             if (!ok) {
-                // Skip true / false / null without using them.
+                // true and false matter for one key only; anything else is
+                // stepped over without being used.
+                if (strcmp(key, "enabled") == 0) {
+                    if (strncmp(p, "true", 4) == 0) {
+                        out.enabled = true;
+                        out.has_enabled = true;
+                    } else if (strncmp(p, "false", 5) == 0) {
+                        out.enabled = false;
+                        out.has_enabled = true;
+                    }
+                }
                 while (*p && *p != ',' && *p != '}') ++p;
             } else if (strcmp(key, "value") == 0) {
                 out.value = value;
@@ -126,6 +144,15 @@ bool parseCommand(const char *line, Command &out) {
             } else if (strcmp(key, "max") == 0) {
                 out.max_c = value;
                 out.has_max = true;
+            } else if (strcmp(key, "a") == 0) {
+                out.a = value;
+                out.has_a = true;
+            } else if (strcmp(key, "b") == 0) {
+                out.b = value;
+                out.has_b = true;
+            } else if (strcmp(key, "c") == 0) {
+                out.c = value;
+                out.has_c = true;
             }
         }
 
@@ -162,6 +189,14 @@ size_t formatStatus(char *buf, size_t size, const Controller &controller,
                       snapshot.coolant_in_raw, 0);
     appendMeasurement(buf, size, at, "coolant_out", snapshot.coolant_out,
                       snapshot.coolant_out_raw, 0);
+
+    if (at < size) {
+        at += snprintf(buf + at, size - at,
+                       ",\"cal\":\"%s\",\"plate_cal\":%s,\"rectal_cal\":%s",
+                       snapshot.calibration_label ? snapshot.calibration_label : "none",
+                       snapshot.plate_calibrated ? "true" : "false",
+                       snapshot.rectal_calibrated ? "true" : "false");
+    }
 
     if (at < size) {
         at += snprintf(buf + at, size - at,
@@ -212,6 +247,24 @@ size_t formatAck(char *buf, size_t size, const char *command, bool accepted,
                                  "{\"type\":\"ack\",\"cmd\":\"%s\",\"accepted\":%s,\"reason\":\"%s\"}",
                                  command ? command : "", accepted ? "true" : "false",
                                  reason ? reason : "");
+    return written < 0 ? 0 : static_cast<size_t>(written);
+}
+
+size_t formatCalibration(char *buf, size_t size, Channel channel,
+                         const ChannelCal &cal, const char *label, bool stored) {
+    if (!buf || size == 0) return 0;
+    // The coefficients need their exponents: c is around 1e-7, and %f would
+    // print it as zero.
+    const int written = snprintf(
+        buf, size,
+        "{\"type\":\"cal\",\"channel\":\"%s\",\"enabled\":%s,"
+        "\"a\":%.9g,\"b\":%.9g,\"c\":%.9g,"
+        "\"t_min_c\":%.3f,\"t_max_c\":%.3f,"
+        "\"label\":\"%s\",\"stored\":%s}",
+        channelName(channel), cal.enabled ? "true" : "false",
+        static_cast<double>(cal.a), static_cast<double>(cal.b), static_cast<double>(cal.c),
+        static_cast<double>(cal.t_min_c), static_cast<double>(cal.t_max_c),
+        label ? label : "", stored ? "true" : "false");
     return written < 0 ? 0 : static_cast<size_t>(written);
 }
 

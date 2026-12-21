@@ -1,21 +1,24 @@
 // Musehypothermi – minimal regulation firmware for Arduino Uno R4 Minima.
 //
-// Scope on purpose: two temperature channels, one regulator on the plate, one
-// PWM output with direction, and a JSON line protocol. No profiles, no EEPROM,
-// no breathing monitor, no calibration tables. Those come back only after this
-// layer has been measured on the bench.
+// Scope on purpose: four temperature channels, one regulator on the plate, one
+// PWM output with direction, a JSON line protocol, and stored sensor
+// calibration. No profiles and no breathing monitor: those come back only after
+// this layer has been measured on the bench.
 //
 // Build:  arduino-cli compile --fqbn arduino:renesas_uno:minima firmware/muse_min
 // Upload: arduino-cli upload  --fqbn arduino:renesas_uno:minima -p <PORT> firmware/muse_min
 
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <pwm.h>
 #include <string.h>
 
+#include "src/calibration.h"
 #include "src/control.h"
 #include "src/protocol.h"
 #include "src/reference.h"
 #include "src/thermistor.h"
+
 
 // --- Wiring ---------------------------------------------------------------
 // Confirm every one of these against the actual board before driving power.
@@ -40,6 +43,13 @@ static constexpr uint32_t kSensorPeriodMs = 100;
 
 static muse::Controller controller;
 static muse::ThermistorConfig thermistor;
+
+// Sensor calibration lives in RAM and is applied on every reading. Storage is
+// only a place to keep it across a reset, so `calibrationStored` tracks whether
+// the two agree. They differ from the moment a coefficient is changed until a
+// save has been written and read back, and the status says so.
+static muse::CalibrationSet calibration;
+static bool calibrationStored = false;
 static PwmOut plantPwm(kPwmPin);
 
 static muse::Measurement plate;
@@ -110,8 +120,12 @@ static void readSensors(uint32_t now) {
 #else
     plateRaw = analogRead(kPlatePin);
     rectalRaw = analogRead(kRectalPin);
-    const muse::Measurement newPlate = muse::readThermistor(thermistor, plateRaw, now);
-    const muse::Measurement newRectal = muse::readThermistor(thermistor, rectalRaw, now);
+    const muse::Measurement newPlate = muse::readThermistor(
+        thermistor, calibration.channels[static_cast<size_t>(muse::Channel::Plate)],
+        plateRaw, now);
+    const muse::Measurement newRectal = muse::readThermistor(
+        thermistor, calibration.channels[static_cast<size_t>(muse::Channel::Rectal)],
+        rectalRaw, now);
 
     // An invalid reading does not overwrite the last good value's timestamp:
     // the age of the newest valid measurement is what the blocking logic uses.
@@ -122,8 +136,12 @@ static void readSensors(uint32_t now) {
 
     coolantInRaw = analogRead(kCoolantInPin);
     coolantOutRaw = analogRead(kCoolantOutPin);
-    coolantIn = muse::readThermistor(thermistor, coolantInRaw, now);
-    coolantOut = muse::readThermistor(thermistor, coolantOutRaw, now);
+    coolantIn = muse::readThermistor(
+        thermistor, calibration.channels[static_cast<size_t>(muse::Channel::CoolantIn)],
+        coolantInRaw, now);
+    coolantOut = muse::readThermistor(
+        thermistor, calibration.channels[static_cast<size_t>(muse::Channel::CoolantOut)],
+        coolantOutRaw, now);
 
     referenceRaw = analogRead(kReferencePin);
     referenceState = muse::checkReference(referenceConfig, referenceRaw);
@@ -144,12 +162,43 @@ static void sendStatus(uint32_t now) {
     snapshot.coolant_out = coolantOut;
     snapshot.coolant_in_raw = coolantInRaw;
     snapshot.coolant_out_raw = coolantOutRaw;
+    snapshot.calibration_label = calibration.label[0] != '\0' ? calibration.label : "none";
+    snapshot.plate_calibrated =
+        calibration.channels[static_cast<size_t>(muse::Channel::Plate)].enabled;
+    snapshot.rectal_calibrated =
+        calibration.channels[static_cast<size_t>(muse::Channel::Rectal)].enabled;
     snapshot.reference = referenceState;
     snapshot.reference_raw = referenceRaw;
     snapshot.reference_expected_raw = referenceConfig.expected_raw;
     snapshot.simulated = MUSE_SIMULATE;
     emit(muse::formatStatus(out, sizeof(out), controller, snapshot));
 }
+
+
+// --- Calibration storage --------------------------------------------------
+// The record sits at the start of the emulated EEPROM. Writes happen only on
+// an explicit calsave, because the R4 emulates its EEPROM in data flash and
+// every write costs an erase cycle.
+static constexpr int kCalEepromAddr = 0;
+
+static void emitCalibration(muse::Channel channel) {
+    emit(muse::formatCalibration(out, sizeof(out), channel,
+                                 calibration.channels[static_cast<size_t>(channel)],
+                                 calibration.label, calibrationStored));
+}
+
+// The board's EEPROM as a byte store. The R4 emulates it in data flash, so
+// writes cost erase cycles and happen only on an explicit calsave.
+struct EepromStore {
+    uint8_t read(size_t index) {
+        return EEPROM.read(kCalEepromAddr + static_cast<int>(index));
+    }
+    void write(size_t index, uint8_t value) {
+        EEPROM.write(kCalEepromAddr + static_cast<int>(index), value);
+    }
+};
+
+static EepromStore eepromStore;
 
 static void handleLine(uint32_t now) {
     muse::Command command;
@@ -274,6 +323,75 @@ static void handleLine(uint32_t now) {
             return;
         }
 
+        case muse::CommandKind::Cal: {
+            const muse::Channel channel = muse::channelFromName(command.channel);
+            if (channel == muse::Channel::Count) {
+                emit(muse::formatAck(out, sizeof(out), "cal", false, "unknown_channel"));
+                return;
+            }
+
+            muse::ChannelCal candidate =
+                calibration.channels[static_cast<size_t>(channel)];
+            if (command.has_enabled) candidate.enabled = command.enabled;
+            if (command.has_a) candidate.a = command.a;
+            if (command.has_b) candidate.b = command.b;
+            if (command.has_c) candidate.c = command.c;
+            if (command.has_min) candidate.t_min_c = command.min_c;
+            if (command.has_max) candidate.t_max_c = command.max_c;
+
+            // Enabling a curve takes all five numbers in the same command, so a
+            // half-specified calibration can never go live.
+            if (candidate.enabled &&
+                !(command.has_a && command.has_b && command.has_c &&
+                  command.has_min && command.has_max) &&
+                !calibration.channels[static_cast<size_t>(channel)].enabled) {
+                emit(muse::formatAck(out, sizeof(out), "cal", false, "incomplete"));
+                return;
+            }
+            if (!muse::calIsSane(candidate)) {
+                emit(muse::formatAck(out, sizeof(out), "cal", false, "unsound"));
+                return;
+            }
+
+            calibration.channels[static_cast<size_t>(channel)] = candidate;
+            calibrationStored = false;  // RAM now differs from storage
+            emitCalibration(channel);
+            emit(muse::formatAck(out, sizeof(out), "cal", true, ""));
+            return;
+        }
+
+        case muse::CommandKind::CalSave: {
+            if (command.text[0] != '\0') {
+                strncpy(calibration.label, command.text, sizeof(calibration.label) - 1);
+                calibration.label[sizeof(calibration.label) - 1] = '\0';
+            }
+            const bool verified = muse::saveCalibration(eepromStore, calibration);
+            calibrationStored = verified;
+            emit(muse::formatAck(out, sizeof(out), "calsave", verified,
+                                 verified ? "" : "readback_failed"));
+            return;
+        }
+
+        case muse::CommandKind::CalLoad: {
+            const bool ok = muse::loadCalibration(eepromStore, calibration);
+            calibrationStored = ok;
+            if (ok) {
+                for (size_t i = 0; i < muse::kChannelCount; ++i) {
+                    emitCalibration(static_cast<muse::Channel>(i));
+                }
+            }
+            emit(muse::formatAck(out, sizeof(out), "calload", ok, ok ? "" : "no_record"));
+            return;
+        }
+
+        case muse::CommandKind::CalGet: {
+            for (size_t i = 0; i < muse::kChannelCount; ++i) {
+                emitCalibration(static_cast<muse::Channel>(i));
+            }
+            emit(muse::formatAck(out, sizeof(out), "calget", true, ""));
+            return;
+        }
+
         default:
             emit(muse::formatAck(out, sizeof(out), "?", false, "unknown_command"));
             return;
@@ -302,9 +420,16 @@ void setup() {
     controller.reset(now);
     lastSensorMs = now;
     lastControlMs = now;
-    readSensors(now);
 
     emit(muse::formatEvent(out, sizeof(out), "boot", muse::kFirmwareVersion));
+
+    // A board with no stored calibration still reads temperatures, through the
+    // physical beta model. The event says which of the two is in force, because
+    // that is the difference between a calibrated reading and an estimate.
+    calibrationStored = muse::loadCalibration(eepromStore, calibration);
+    emit(muse::formatEvent(out, sizeof(out), "calibration",
+                           calibrationStored ? calibration.label : "none"));
+    readSensors(now);
 }
 
 void loop() {

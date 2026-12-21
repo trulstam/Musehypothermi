@@ -13,3 +13,9 @@ g++ -std=c++17 -Wall -Wextra -O1 \
   "$here/../firmware/muse_min/src/thermistor.cpp" \
   -o "$out/test_control"
 "$out/test_control"
+
+g++ -std=c++17 -Wall -Wextra -O1 \
+  "$here/test_cascade_sim.cpp" \
+  "$here/../firmware/muse_min/src/control.cpp" \
+  -o "$out/test_cascade_sim"
+"$out/test_cascade_sim"

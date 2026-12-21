@@ -110,6 +110,7 @@ Statuslinjen skiller mellom det regulatoren ba om og det som faktisk ble satt:
 | `armed`, `mode`, `limit_pct`, `kp`, `ki`, `kd` | tilstand og parametre |
 | `plate_setpoint_c` | hva den indre sløyfa faktisk sikter platen mot |
 | `rectal_floor_c`, `floor_active` | kjernegulvet, og om det holder kjølingen tilbake akkurat nå |
+| `envelope_hold` | platen er utenfor operatørens arbeidsområde, og retningen ut av det er nektet |
 | `outer_kp`, `outer_ki` | den ytre sløyfas parametre |
 | `cal`, `plate_cal`, `rectal_cal` | hvilken kalibrering som gjelder, og om kanalen bruker en kurve eller modellen |
 | `fw`, `proto`, `sim`, `uptime_ms` | identitet: firmware, protokoll, simulert eller benk |
@@ -121,9 +122,19 @@ ganger i prosjektets historie, så den er låst med en test.
 
 - Ved oppstart er systemet stoppet. Utgangen kan ikke drives før `arm`.
 - `arm` avvises hvis platemålingen er ugyldig, for gammel eller utenfor arbeidsområdet.
+  Å starte og å fortsette er to forskjellige spørsmål: en kjøring kan ikke startes utenfor
+  arbeidsområdet, men en kjøring som driver ut av det stoppes ikke, se under.
 - Arbeidsområdet er 5–45 °C som standard. Gulvet på 5 °C er en dyregrense: en benkkjøring
   uten dyr kan senke det med `envelope`, men aldri forbi −10 og 50 °C, som ligger fast i
   koden. Under null rimer platen og følerne.
+- Operatørens arbeidsområde er en retningsklamring, ikke en sperre. Er platen under gulvet,
+  kan utgangen varme men ikke kjøle; over taket omvendt. Statuslinjens `envelope_hold`
+  sier når det holder. Det ble rettet 21.12.2026 etter at simuleringen viste at en sperre
+  gjorde det motsatte av hensikten: med platekonvolutt fra 30 °C og kjernemål 25 °C nullet
+  sperren utgangen, platen drev mot romtemperatur, og kjernen fulgte ned til 21 °C — altså
+  kaldere enn noe mål noen hadde bedt om, fordi en stoppet maskin ikke kan varme.
+- Bare absoluttgrensene −10 og 50 °C stopper maskinen (`plate_out_of_range`). Utenfor dem
+  stoler vi ikke nok på målingen til å regulere på den.
 - Enhver sperre nuller utgangen i samme steg, uten filtrering eller nedrampning.
 - Den harde grensen settes til slutt, etter all annen beregning, så en senket
   grense virker fra neste steg.
@@ -263,8 +274,35 @@ Statuslinjen rapporterer både kjernemålet (`setpoint_c`) og det avledede
 platesettpunktet (`plate_setpoint_c`), så de to kan aldri forveksles i en logg.
 
 Den ytre sløyfa har egne parametre, fordi kjernen er en tregere prosess enn
-platen bak sine målte 158 sekunder. De står forsiktig lavt fra start, og skal
-settes når del D i testplanen har gitt `C_m` og `U_pm` for musemasse.
+platen bak sine målte 158 sekunder. Standard er kp 2,0 og ki 0,006, valgt i en
+robusthetssveip over tolv tenkelige kjernenoder (platekobling 0,04–0,6 W/K, varmekapasitet
+52–208 J/K): kp 2 er aldri den dårligste, mens kp 5 vinner i de løst koblede tilfellene og
+taper i de tett koblede. Endelige tall settes når del D har gitt `C_m` og `U_pm`.
+
+Ytre `kd` virker nå. Den ble tatt imot og ignorert fram til 21.12.2026, og en innstilling
+som kan skrives og i stillhet ikke gjør noe er samme slags feil som den tapte rektalgrensen.
+Den hjelper lite mot denne prosessen — kjernen er for treg og glatt til at det er mye å
+forutse — men den gjør nå det den sier.
+
+### Hva simuleringen mot den målte plantmodellen viste
+
+`host_tests/test_cascade_sim.cpp` kjører den ekte regulatoren mot FOPDT-modellen fra
+17.12.2026 med en anslått kjernenode. To funn gjelder maskinvaren, ikke reguleringen:
+
+- **20 % pådrag rekker ikke til 37 °C.** Med målt varmeforsterkning 0,74 °C/% ligger platens
+  eget maksimum på omtrent 21 + 14,8 = 35,8 °C, under kjernemålet, så sløyfa metter og
+  stopper rundt 33. Enhver kjøring som skal holde en kjerne over ca. 30 °C trenger hevet
+  grense. Gjenoppvarmingstesten kjører derfor på 40 %.
+- **Undersvinget bestemmes av dyret, ikke av sløyfa.** Over de samme tolv kjernenodene går
+  det fra 0,6 til 5,4 °C uansett hvilke ytre parametre man velger. Nominelt er det 1,7 °C.
+- **Kjernen kryper omtrent to grader under gulvet før den snur.** Gulvet kan først slå inn
+  når kjernen alt er under det, og da er platen fortsatt kald med elleve sekunders dødtid i
+  lufta. Sett derfor gulvet et par grader over den virkelige grensen inntil del D gir
+  koblingstallet som trengs til et foroverkoblet ledd.
+- Og et fysisk poeng som er lett å gå i: en plate klamret på konvoluttgulvet holder *ikke*
+  kjernen der. Dyret taper også varme til rommet, så 0,1·(30 − T) = 0,02·(T − 21) gir
+  T = 28,5 °C mot et konvoluttgulv på 30. Konvolutten binder platen, og gjennom den kjernen,
+  men ikke til samme tall.
 
 ### Kjernegulvet
 
@@ -285,3 +323,17 @@ stedet for å skylde på platemålingen.
 Dette er regelen den gamle firmwaren mistet. Profilen bar en
 `rectal_override_target` som aldri nådde kortet, så grensen fantes bare i GUI-ets
 forestilling om hva kortet gjorde.
+
+### Kjøre kaskaden fra PC-en
+
+```
+python3 tools/muse_monitor.py -p COM3 --cascade 33 --floor-c 30 \
+    --plate-min-c 15 --plate-max-c 40 --limit 40 --seconds 3600 \
+    --log logs/E-KASKADE.jsonl --run-id E1 --mass-g 28
+```
+
+`--floor-c` er obligatorisk. Verten setter gulvet, **leser det tilbake ut av en
+statuslinje**, og armerer først når kortet melder samme tall. En kvittering sier at
+kommandoen ble forstått; statuslinjen sier hva regulatoren faktisk holder. Det er to
+forskjellige påstander, og det ligger et dyr på forskjellen. Kjøringen avbrytes av seg selv
+hvis kjernemålingen faller ut eller kortet begynner å blokkere.

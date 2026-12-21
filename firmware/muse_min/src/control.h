@@ -126,10 +126,19 @@ public:
     // outside cascade mode; in cascade mode it is what the outer loop asked
     // for, after the plate envelope has bounded it.
     float plateSetpoint() const { return plate_setpoint_; }
+    // The core target the outer loop is actually working toward. The floor wins
+    // over the operator's setpoint, so asking for a core below the floor gets
+    // the floor; this reports which number is in force.
+    float coreTarget() const {
+        return limits_.rectal_min_c > kRectalFloorOff && setpoint_ < limits_.rectal_min_c
+                   ? limits_.rectal_min_c
+                   : setpoint_;
+    }
     // True when the core floor is set and currently holding cooling back. It is
     // reported rather than inferred, so a floor that is not protecting anything
     // cannot look like one that is.
     bool floorActive() const { return floor_active_; }
+    bool envelopeHold() const { return envelope_hold_; }
 
     static const char *blockName(Block block);
     static const char *modeName(Mode mode);
@@ -152,10 +161,13 @@ private:
     Block block_ = Block::Stopped;
     uint16_t block_mask_ = 0;
 
-    PidGains outer_gains_{0.8f, 0.004f, 0.0f};
+    PidGains outer_gains_{2.0f, 0.006f, 0.0f};
     float plate_setpoint_ = 25.0f;
     float outer_integral_ = 0.0f;
     bool floor_active_ = false;
+    bool envelope_hold_ = false;
+    float last_outer_error_ = 0.0f;
+    bool have_outer_error_ = false;
 
     float integral_ = 0.0f;
     float last_error_ = 0.0f;

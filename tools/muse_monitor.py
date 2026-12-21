@@ -249,6 +249,84 @@ def step_test(link: Link, percent: float, seconds: float, limit: float, hz: floa
         print(describe(message))
 
 
+def run_cascade(link: Link, core_target_c: float, floor_c: float, seconds: float,
+                limit: float, hz: float, plate_min_c: float, plate_max_c: float,
+                outer_kp: float, outer_ki: float,
+                reference: Optional["fluke1524.Poller"] = None) -> None:
+    """Hold a core temperature with the cascade, then stop.
+
+    The core floor is set first and read back out of a status line before arming.
+    The firmware refuses to arm cascade without a floor, so an ack alone would be
+    enough to proceed -- but an ack says the command parsed, and the status line
+    says what the regulator is actually holding. They are different claims, and
+    an animal is lying on the difference.
+    """
+    if floor_c is None:
+        raise SystemExit("Kaskade krever --floor-c. Firmwaren nekter å armere uten.")
+    if core_target_c < floor_c:
+        print(f"Merk: målet {core_target_c:.1f} °C ligger under gulvet {floor_c:.1f} °C. "
+              "Gulvet vinner, så kjernen reguleres mot gulvet.")
+
+    link.send({"cmd": "limit", "value": limit})
+    link.send({"cmd": "envelope", "min": plate_min_c, "max": plate_max_c})
+    link.send({"cmd": "rectalfloor", "value": floor_c})
+    link.send({"cmd": "outer", "kp": outer_kp, "ki": outer_ki})
+    link.send({"cmd": "stream", "value": hz})
+
+    # Read the floor back off the board before anything is armed.
+    confirmed = None
+    deadline = time.time() + 5.0
+    while time.time() < deadline and confirmed is None:
+        for message in link.poll(until=min(deadline, time.time() + 0.5)):
+            print(describe(message))
+            if message.get("type") == "status":
+                confirmed = message.get("rectal_floor_c")
+                break
+        time.sleep(0.05)
+    if confirmed is None:
+        raise SystemExit("Fikk ingen statuslinje å lese gulvet ut av. Armerer ikke.")
+    if abs(float(confirmed) - floor_c) > 0.05:
+        raise SystemExit(
+            f"Kortet holder gulvet {float(confirmed):.2f} °C, ikke {floor_c:.2f} °C. Armerer ikke.")
+    print(f"Kjernegulvet bekreftet på kortet: {float(confirmed):.2f} °C.")
+
+    link.send({"cmd": "mode", "value": "cascade"})
+    link.send({"cmd": "setpoint", "value": core_target_c})
+    link.send({"cmd": "arm"})
+
+    print(f"Kaskade: kjernemål {core_target_c:.1f} °C, gulv {floor_c:.1f} °C, "
+          f"plate {plate_min_c:.1f}–{plate_max_c:.1f} °C, grense {limit:.1f} %. "
+          "Ctrl-C stopper og nuller utgangen.")
+
+    end = time.time() + seconds
+    last_ping = 0.0
+    try:
+        while time.time() < end:
+            service_reference(link, reference)
+            if time.time() - last_ping > 1.0:
+                link.send({"cmd": "ping"})
+                last_ping = time.time()
+            for message in link.poll(until=min(end, time.time() + 0.2)):
+                print(describe(message))
+                if message.get("type") != "status":
+                    continue
+                # A cascade run stands on the core measurement. Losing it is not
+                # a thing to ride out: the firmware blocks, and so do we.
+                if message.get("rectal_valid") is False:
+                    print("AVBRYTER: kjernemålingen er ugyldig.")
+                    return
+                block = message.get("block")
+                if block not in (None, "none"):
+                    print(f"AVBRYTER: kortet blokkerer ({block}).")
+                    return
+            time.sleep(0.05)
+    finally:
+        link.send({"cmd": "stop"})
+        time.sleep(0.5)
+        for message in link.poll():
+            print(describe(message))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                     formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -275,6 +353,18 @@ def main() -> int:
     parser.add_argument("--ref-baud", type=int, default=fluke1524.BAUD)
     parser.add_argument("--ref-channels", default="1",
                         help="kanaler på 1524, f.eks. \"1\" eller \"1,2\" (termopar kun på 1)")
+    parser.add_argument("--cascade", type=float, metavar="KJERNE_C",
+                        help="hold denne kjernetemperaturen med kaskaden")
+    parser.add_argument("--floor-c", type=float,
+                        help="kjernegulv: under dette nektes kjøling. Kreves av --cascade")
+    parser.add_argument("--plate-min-c", type=float, default=15.0,
+                        help="platekonvoluttens gulv under --cascade")
+    parser.add_argument("--plate-max-c", type=float, default=40.0,
+                        help="platekonvoluttens tak under --cascade")
+    parser.add_argument("--outer-kp", type=float, default=2.0,
+                        help="ytre sløyfes forsterkning")
+    parser.add_argument("--outer-ki", type=float, default=0.006,
+                        help="ytre sløyfes integralledd")
     parser.add_argument("--run-id", help="kjøringens navn, f.eks. B3 eller C6")
     parser.add_argument("--flow", help="flow-innstilling, f.eks. lav, midt, hoy eller l/min")
     parser.add_argument("--coolant-c", type=float, help="kjølevannets inntakstemperatur")
@@ -348,6 +438,10 @@ def main() -> int:
                 link.send(payload)
                 for message in link.poll(until=time.time() + 1.0):
                     print(describe(message))
+        elif args.cascade is not None:
+            run_cascade(link, args.cascade, args.floor_c, args.seconds, args.limit,
+                        args.hz, args.plate_min_c, args.plate_max_c,
+                        args.outer_kp, args.outer_ki, reference)
         elif args.sequence:
             run_sequence(link, parse_phases(args.sequence), args.limit, args.hz,
                         args.abort_below, args.abort_above, reference)

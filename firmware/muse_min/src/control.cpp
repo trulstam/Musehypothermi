@@ -33,6 +33,7 @@ void Controller::reset(uint32_t now_ms) {
     integral_ = 0.0f;
     last_error_ = 0.0f;
     have_last_error_ = false;
+    have_outer_error_ = false;
     last_update_ms_ = now_ms;
     last_heartbeat_ms_ = now_ms;
     zeroOutput();
@@ -62,6 +63,7 @@ bool Controller::arm(const Measurement &plate, uint32_t now_ms) {
     integral_ = 0.0f;
     outer_integral_ = 0.0f;
     have_last_error_ = false;
+    have_outer_error_ = false;
     last_heartbeat_ms_ = now_ms;
     return true;
 }
@@ -75,6 +77,7 @@ void Controller::stop() {
     outer_integral_ = 0.0f;
     floor_active_ = false;
     have_last_error_ = false;
+    have_outer_error_ = false;
     zeroOutput();
     block_ = Block::Stopped;
     block_mask_ = bit(Block::Stopped);
@@ -86,6 +89,7 @@ void Controller::setMode(Mode mode) {
     integral_ = 0.0f;
     outer_integral_ = 0.0f;
     have_last_error_ = false;
+    have_outer_error_ = false;
     if (mode == Mode::Off) {
         zeroOutput();
     }
@@ -142,8 +146,15 @@ Block Controller::evaluate(uint32_t now_ms, const Measurement &plate,
     if (!armed_) note(Block::NotArmed);
     if (!plate.valid) note(Block::PlateInvalid);
     if (elapsedAtLeast(now_ms, plate.stamp_ms, limits_.max_age_ms)) note(Block::PlateStale);
+    // Only the absolute envelope stops the machine. The operator's envelope is
+    // handled further down as an asymmetric clamp, because stopping on it does
+    // the opposite of what it is for: a plate that has drifted below the
+    // operator's floor needs warming, and a stopped machine cannot warm it. The
+    // simulation found this directly -- a 30 C plate floor with a 25 C core
+    // target let the core fall to room temperature, colder than any target,
+    // because the block zeroed the output and then nothing brought it back.
     if (plate.valid &&
-        (plate.value_c < limits_.plate_min_c || plate.value_c > limits_.plate_max_c)) {
+        (plate.value_c < kAbsolutePlateMinC || plate.value_c > kAbsolutePlateMaxC)) {
         note(Block::PlateOutOfRange);
     }
     if (!reference_ok_) note(Block::ReferenceLost);
@@ -184,7 +195,10 @@ float Controller::update(uint32_t now_ms, const Measurement &plate,
         integral_ = 0.0f;
         outer_integral_ = 0.0f;
         have_last_error_ = false;
+    have_outer_error_ = false;
+        have_outer_error_ = false;
         floor_active_ = false;
+        envelope_hold_ = false;
         plate_setpoint_ = setpoint_;
         zeroOutput();
         return output_;
@@ -197,21 +211,71 @@ float Controller::update(uint32_t now_ms, const Measurement &plate,
     // as the plate envelope allows -- which is what makes the envelope a real
     // bound on the animal's surroundings and not just advice to the inner loop.
     if (mode_ == Mode::Cascade) {
-        const float outer_error = setpoint_ - rectal.value_c;
+        // The floor wins over the setpoint. A core below the floor is not a
+        // thing the machine may be asked for, so the loop regulates toward the
+        // floor instead. Clamping only the plate cannot do this: the animal also
+        // loses heat to the room, so a plate held at the floor leaves the core
+        // settling below it -- 28.5 against a 30 floor in the simulation, with
+        // the estimated ambient coupling. Holding the core at the floor takes a
+        // plate warmer than the floor, and only the loop knows how much warmer.
+        const float target = coreTarget();
+        const float outer_error = target - rectal.value_c;
+
+        // Derivative on the core, which is what anticipates the long coast. The
+        // outer gains carried a kd field that nothing read before this; a
+        // setting that can be written and silently does nothing is the same
+        // class of fault as the lost rectal limit, so it is either used or
+        // refused, and here it is used.
+        float outer_derivative = 0.0f;
+        if (have_outer_error_ && dt > 0.0f) {
+            outer_derivative = (outer_error - last_outer_error_) / dt;
+        }
+        last_outer_error_ = outer_error;
+        have_outer_error_ = true;
+
+        const float lead = outer_gains_.kp * outer_error + outer_gains_.kd * outer_derivative;
         const float candidate = outer_integral_ + outer_gains_.ki * outer_error * dt;
-        const float proposed = setpoint_ + outer_gains_.kp * outer_error + candidate;
+        const float proposed = target + lead + candidate;
         const bool at_edge =
             proposed <= limits_.plate_min_c || proposed >= limits_.plate_max_c;
-        const bool pushing_further = (proposed > setpoint_) == (outer_error > 0.0f);
+        const bool pushing_further = (proposed > target) == (outer_error > 0.0f);
         if (!(at_edge && pushing_further)) {
             outer_integral_ = candidate;
         }
-        plate_setpoint_ = clampf(setpoint_ + outer_gains_.kp * outer_error + outer_integral_,
+        plate_setpoint_ = clampf(target + lead + outer_integral_,
                                  limits_.plate_min_c, limits_.plate_max_c);
     } else {
         plate_setpoint_ = setpoint_;
         outer_integral_ = 0.0f;
+        have_outer_error_ = false;
     }
+
+    // The core floor, first half: what the plate is allowed to be.
+    //
+    // A simulation against the measured plant found the hole in doing this with
+    // the output sign alone. Ask for a core of 25 under a floor of 30 and the
+    // outer loop drives the plate setpoint to 25; holding a plate at 25 in a
+    // 21-degree room takes a positive, warming drive, so the sign clamp never
+    // fires, and the animal is cooled to 25 by a plate the firmware is heating.
+    // What harms the animal is the temperature of the plate it lies on, not the
+    // direction of the current. So while the core is below the floor, the plate
+    // may not be asked to sit below the floor either.
+    floor_active_ = limits_.rectal_min_c > kRectalFloorOff && rectal.valid &&
+                    rectal.value_c < limits_.rectal_min_c;
+    if (floor_active_ && mode_ != Mode::Cascade) {
+        const float lowest = limits_.rectal_min_c < limits_.plate_max_c
+                                 ? limits_.rectal_min_c
+                                 : limits_.plate_max_c;
+        if (plate_setpoint_ < lowest) {
+            plate_setpoint_ = lowest;
+            if (outer_integral_ < 0.0f) outer_integral_ = 0.0f;
+        }
+    }
+
+    // The operator's plate envelope, as an asymmetric clamp on the plate
+    // setpoint. The inner loop then pulls back toward the envelope by itself.
+    envelope_hold_ = plate.valid && (plate.value_c < limits_.plate_min_c ||
+                                     plate.value_c > limits_.plate_max_c);
 
     if (mode_ == Mode::Manual) {
         requested_ = manual_percent_;
@@ -240,19 +304,32 @@ float Controller::update(uint32_t now_ms, const Measurement &plate,
         requested_ = proportional + integral_ + gains_.kd * derivative;
     }
 
-    // The core floor. Below it the output may warm but never cool, in every
-    // mode, whenever the core reading is usable. Warming rather than stopping:
-    // a stop leaves an animal cold with nothing bringing it back.
-    floor_active_ = false;
-    if (limits_.rectal_min_c > kRectalFloorOff && rectal.valid &&
-        rectal.value_c < limits_.rectal_min_c) {
-        floor_active_ = true;
-        if (requested_ < 0.0f) {
+    // The core floor, second half: which way the output may push. This is what
+    // catches manual mode, where there is no setpoint to clamp. Warming rather
+    // than stopping, because a stop leaves an animal cold with nothing bringing
+    // it back.
+    if (floor_active_ && requested_ < 0.0f) {
+        requested_ = 0.0f;
+        // Do not let either loop keep integrating toward more cooling while the
+        // floor is holding it back.
+        if (integral_ < 0.0f) integral_ = 0.0f;
+        if (outer_integral_ < 0.0f) outer_integral_ = 0.0f;
+    }
+
+    // The operator envelope, as a direction clamp. Below the floor the output
+    // may warm but not cool, above the ceiling the reverse -- the same shape as
+    // the core floor, and for the same reason. Manual mode is clamped too: an
+    // operator holding a drive that is carrying the plate out of the envelope
+    // they themselves set is the case this exists for.
+    if (envelope_hold_ && plate.valid) {
+        if (plate.value_c < limits_.plate_min_c && requested_ < 0.0f) {
             requested_ = 0.0f;
-            // Do not let either loop keep integrating toward more cooling while
-            // the floor is holding it back.
             if (integral_ < 0.0f) integral_ = 0.0f;
             if (outer_integral_ < 0.0f) outer_integral_ = 0.0f;
+        } else if (plate.value_c > limits_.plate_max_c && requested_ > 0.0f) {
+            requested_ = 0.0f;
+            if (integral_ > 0.0f) integral_ = 0.0f;
+            if (outer_integral_ > 0.0f) outer_integral_ = 0.0f;
         }
     }
 

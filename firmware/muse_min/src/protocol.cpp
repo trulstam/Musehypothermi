@@ -198,11 +198,15 @@ size_t formatStatus(char *buf, size_t size, const Controller &controller,
         // rather than inferred from the numbers, so a floor that protects
         // nothing cannot be mistaken for one that does.
         at += snprintf(buf + at, size - at,
-                       ",\"plate_setpoint_c\":%.2f,\"rectal_floor_c\":%.2f,"
-                       "\"floor_active\":%s,\"outer_kp\":%.4f,\"outer_ki\":%.5f",
+                       ",\"core_target_c\":%.2f,\"plate_setpoint_c\":%.2f,"
+                       "\"rectal_floor_c\":%.2f,"
+                       "\"floor_active\":%s,\"envelope_hold\":%s,"
+                       "\"outer_kp\":%.4f,\"outer_ki\":%.5f",
+                       static_cast<double>(controller.coreTarget()),
                        static_cast<double>(controller.plateSetpoint()),
                        static_cast<double>(controller.limits().rectal_min_c),
                        controller.floorActive() ? "true" : "false",
+                       controller.envelopeHold() ? "true" : "false",
                        static_cast<double>(controller.outerGains().kp),
                        static_cast<double>(controller.outerGains().ki));
     }

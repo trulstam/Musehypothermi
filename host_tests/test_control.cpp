@@ -300,6 +300,113 @@ static void test_envelope_is_adjustable_within_absolute_limits() {
     CHECK(c.block() == Block::PlateOutOfRange, "reason is the envelope");
 }
 
+// The operator's plate envelope used to stop the machine. The cascade
+// simulation showed that doing the opposite of what it is for: with a 30 C
+// plate floor and a 25 C core target, the block zeroed the output, the plate
+// drifted to room temperature and the core followed it down to 21 -- colder
+// than any target anyone had asked for. A plate below the operator's floor
+// needs warming, and a stopped machine cannot warm it.
+static void test_operator_envelope_clamps_direction_instead_of_stopping() {
+    Controller c;
+    c.reset(0);
+    Limits limits;
+    limits.max_percent = 50.0f;
+    limits.plate_min_c = 20.0f;
+    limits.plate_max_c = 40.0f;
+    c.setLimits(limits);
+    CHECK(c.arm(goodPlate(30.0f, 0), 0), "armed inside the envelope");
+    c.setMode(Mode::Manual);
+
+    // Below the operator's floor: running, not blocked.
+    c.setManualPercent(-30.0f);
+    const float cooling = c.update(1000, goodPlate(18.0f, 1000));
+    CHECK(c.block() == Block::None, "a plate below the operator floor does not block");
+    CHECK(c.envelopeHold(), "it reports the envelope hold instead");
+    CHECK_NEAR(cooling, 0.0f, 1e-4f, "and cooling is refused there");
+
+    c.setManualPercent(30.0f);
+    CHECK_NEAR(c.update(2000, goodPlate(18.0f, 2000)), 30.0f, 1e-4f,
+               "while warming back toward the envelope is allowed");
+
+    // Above the ceiling, the other way round.
+    c.setManualPercent(30.0f);
+    CHECK_NEAR(c.update(3000, goodPlate(45.0f, 3000)), 0.0f, 1e-4f,
+               "above the ceiling, heating is refused");
+    c.setManualPercent(-30.0f);
+    CHECK_NEAR(c.update(4000, goodPlate(45.0f, 4000)), -30.0f, 1e-4f,
+               "and cooling back down is allowed");
+
+    // The absolute envelope is still a hard stop: past it we do not trust the
+    // measurement enough to drive on it at all.
+    CHECK_NEAR(c.update(5000, goodPlate(60.0f, 5000)), 0.0f, 1e-4f,
+               "past the absolute ceiling the output is zero");
+    CHECK(c.block() == Block::PlateOutOfRange, "and that one blocks");
+    CHECK(!c.envelopeHold(), "a block clears the envelope hold");
+
+    // While the hold is on, the loop must not keep integrating toward the
+    // direction it is being refused. Otherwise the wind-up is released the
+    // instant the plate comes back inside, as a lurch to full cooling.
+    Controller wind;
+    wind.reset(0);
+    wind.setLimits(limits);
+    wind.setGains(PidGains{1.0f, 2.0f, 0.0f});
+    CHECK(wind.arm(goodPlate(30.0f, 0), 0), "armed for the wind-up check");
+    wind.setMode(Mode::Pid);
+    wind.setSetpoint(10.0f);  // far below the plate, so the loop wants cooling
+    uint32_t t = 0;
+    for (int i = 0; i < 60; ++i) {
+        t += 1000;
+        CHECK_NEAR(wind.update(t, goodPlate(18.0f, t)), 0.0f, 1e-4f,
+                   "cooling stays refused below the envelope floor");
+    }
+    // Back inside the envelope, with nothing left to ask for.
+    wind.setSetpoint(30.0f);
+    t += 1000;
+    const float released = wind.update(t, goodPlate(30.0f, t));
+    CHECK(released > -1.0f,
+          "and no wound-up cooling is released when the plate returns");
+
+    // Arming is a different question from continuing: it still refuses outside
+    // the operator's envelope, so a run cannot be started out of bounds.
+    Controller fresh;
+    fresh.reset(0);
+    fresh.setLimits(limits);
+    CHECK(!fresh.arm(goodPlate(18.0f, 0), 0), "arming outside the envelope is still refused");
+}
+
+// The outer gains carried a kd field that nothing read. A setting that can be
+// written and silently does nothing is the fault this whole restart is about,
+// so this pins that it reaches the plate setpoint.
+static void test_outer_derivative_reaches_the_plate_setpoint() {
+    Limits limits;
+    limits.max_percent = 50.0f;
+    limits.plate_min_c = 5.0f;
+    limits.plate_max_c = 42.0f;
+    limits.rectal_min_c = 20.0f;
+
+    auto run = [&](float kd) {
+        Controller c;
+        c.reset(0);
+        c.setLimits(limits);
+        c.setGains(PidGains{5.0f, 0.0f, 0.0f});
+        c.setOuterGains(PidGains{1.0f, 0.0f, kd});
+        c.setMode(Mode::Cascade);
+        c.setSetpoint(33.0f);
+        CHECK(c.arm(goodPlate(30.0f, 0), 0), "armed");
+        // Two steps, with the core falling one degree between them, so the
+        // derivative of the error is a known, non-zero number.
+        c.update(1000, goodPlate(30.0f, 1000), Measurement{36.0f, true, 1000});
+        c.update(2000, goodPlate(30.0f, 2000), Measurement{35.0f, true, 2000});
+        return c.plateSetpoint();
+    };
+
+    const float without = run(0.0f);
+    const float with = run(10.0f);
+    // The error went from -3 to -2, so its derivative is +1 per second: a
+    // positive kd lifts the setpoint by kd times that.
+    CHECK_NEAR(with - without, 10.0f, 0.1f, "kd moves the setpoint by kd times the error rate");
+}
+
 static void test_protocol_parsing() {
     muse::Command cmd;
     CHECK(muse::parseCommand("{\"cmd\":\"setpoint\",\"value\":33.5}", cmd), "parses setpoint");
@@ -939,6 +1046,8 @@ int main() {
     test_reference_monitor();
     test_reference_blocks_the_output();
     test_envelope_is_adjustable_within_absolute_limits();
+    test_operator_envelope_clamps_direction_instead_of_stopping();
+    test_outer_derivative_reaches_the_plate_setpoint();
     test_protocol_parsing();
     test_status_reports_what_the_operator_needs();
     test_calibration_rejects_nonsense();

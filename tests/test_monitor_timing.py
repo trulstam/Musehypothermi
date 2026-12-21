@@ -91,7 +91,66 @@ def main() -> int:
         print(f"FAIL abort took {elapsed:.2f} s, expected to stop at once")
         failures += 1
 
-    print(f"{3 - failures} of 3 checks passed")
+    # --- The cascade run mode. ---------------------------------------------
+    # The firmware refuses to arm cascade without a core floor, so the host must
+    # not get as far as arming without one either.
+    try:
+        monitor.run_cascade(make_link(EndlessPort()), 33.0, None, 1.0, 20.0, 5.0,
+                            15.0, 40.0, 2.0, 0.006)
+        print("FAIL cascade started without a core floor")
+        failures += 1
+    except SystemExit:
+        pass
+
+    # The floor is read back off a status line before arming. A board reporting
+    # a different floor must stop the run, not be trusted because it acked.
+    class WrongFloorPort(EndlessPort):
+        def readline(self):
+            time.sleep(0.01)
+            return (b'{"type":"status","plate_c":25.0,"plate_valid":true,'
+                    b'"rectal_floor_c":12.0,"block":"none"}\n')
+
+    try:
+        monitor.run_cascade(make_link(WrongFloorPort()), 33.0, 30.0, 1.0, 20.0, 5.0,
+                            15.0, 40.0, 2.0, 0.006)
+        print("FAIL cascade armed against a board holding the wrong floor")
+        failures += 1
+    except SystemExit:
+        pass
+
+    # With the right floor it runs, and arms only after the read-back.
+    class GoodFloorPort(EndlessPort):
+        def readline(self):
+            time.sleep(0.01)
+            return (b'{"type":"status","plate_c":25.0,"plate_valid":true,'
+                    b'"rectal_valid":true,"rectal_floor_c":30.0,"block":"none"}\n')
+
+    port = GoodFloorPort()
+    monitor.run_cascade(make_link(port), 33.0, 30.0, 1.0, 20.0, 5.0,
+                        15.0, 40.0, 2.0, 0.006)
+    sent = b"".join(port.written)
+    if b'"rectalfloor"' not in sent or b'"arm"' not in sent:
+        print("FAIL cascade did not set the floor and arm")
+        failures += 1
+    elif sent.index(b'"rectalfloor"') > sent.index(b'"arm"'):
+        print("FAIL cascade armed before setting the floor")
+        failures += 1
+
+    # A lost core measurement ends the run rather than riding it out.
+    class NoCorePort(EndlessPort):
+        def readline(self):
+            time.sleep(0.01)
+            return (b'{"type":"status","plate_c":25.0,"plate_valid":true,'
+                    b'"rectal_valid":false,"rectal_floor_c":30.0,"block":"none"}\n')
+
+    started = time.time()
+    monitor.run_cascade(make_link(NoCorePort()), 33.0, 30.0, 10.0, 20.0, 5.0,
+                        15.0, 40.0, 2.0, 0.006)
+    if time.time() - started > 3.0:
+        print("FAIL a lost core measurement did not stop the cascade run")
+        failures += 1
+
+    print(f"{8 - failures} of 8 checks passed")
     return 1 if failures else 0
 
 

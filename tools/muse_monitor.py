@@ -257,6 +257,8 @@ def main() -> int:
     parser.add_argument("-b", "--baud", type=int, default=115200)
     parser.add_argument("--log", default="logs/session.jsonl", help="jsonl-logg, tom streng slår av")
     parser.add_argument("--cmd", help="send én kommando som JSON og skriv ut svaret")
+    parser.add_argument("--stdin-commands", action="store_true",
+                        help="les JSON-kommandoer linje for linje fra stdin, f.eks. fra muse_cal.py")
     parser.add_argument("--watch", type=float, metavar="SEK", help="strøm status i så mange sekunder")
     parser.add_argument("--step", type=float, metavar="PROSENT",
                         help="hold et fast pådrag i manuell modus (karakterisering)")
@@ -330,6 +332,22 @@ def main() -> int:
             time.sleep(0.4)
             for message in link.poll():
                 print(describe(message))
+        elif args.stdin_commands:
+            # One command per line, each answered before the next is sent, so a
+            # calsave is never overtaken by the calget that checks it.
+            for raw_line in sys.stdin:
+                raw_line = raw_line.strip()
+                if not raw_line or raw_line.startswith("#"):
+                    continue
+                try:
+                    payload = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    print(f"Hopper over ugyldig JSON: {raw_line}", file=sys.stderr)
+                    continue
+                print(f">> {raw_line}")
+                link.send(payload)
+                for message in link.poll(until=time.time() + 1.0):
+                    print(describe(message))
         elif args.sequence:
             run_sequence(link, parse_phases(args.sequence), args.limit, args.hz,
                         args.abort_below, args.abort_above, reference)
